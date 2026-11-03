@@ -32,10 +32,10 @@ def detect(image_path: str | Path, use_vlm: bool = True) -> DetectionResult:
     bgr = load_bgr(image_path)
     h, w = bgr.shape[:2]
     cands = cvmod.find_candidates(bgr)          # 已按 C.RANK_BY 排好序
+    pool = [c for c in cands if c.cdiff >= C.CDIFF_MIN]
     if C.USE_WHITE_GATE:
-        shortlist = [c for c in cands if c.white_ok][:C.MAX_CANDIDATES]
-    else:
-        shortlist = cands[:C.MAX_CANDIDATES]
+        pool = [c for c in pool if c.white_ok]
+    shortlist = pool[:C.MAX_CANDIDATES]
 
     result = DetectionResult(
         image=image_path.name,

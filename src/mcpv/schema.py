@@ -20,8 +20,9 @@ class Candidate:
     circularity: float          # 圆度 4πA/P²
     ring_s: float               # 环带平均饱和度
     ring_v: float               # 环带平均亮度
-    score: float                # 白底打分 V - 1.5S
-    passed_cv: bool             # 是否通过候选门槛（圆度 + 尺寸）
+    score: float                # 白底打分 V - 1.5S（浅色底特征）
+    cdiff: float = 0.0          # 局部色度对比 = 点内色度 - 环带色度（主排序键）
+    passed_cv: bool = True      # 是否通过候选门槛（圆度 + 尺寸）
     white_ok: bool = False      # 环形带是否像"浅色底"（特征，不参与筛除）
     vlm_verdict: Optional[str] = None   # "A" / "B" / None（没问）
     vlm_text: Optional[str] = None      # 模型原话（证据，不参与判断）
