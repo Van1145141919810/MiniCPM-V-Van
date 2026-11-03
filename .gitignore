@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+data/results/*
+!data/results/.gitkeep
+*.log
+data/synthetic/
+__pycache__/
