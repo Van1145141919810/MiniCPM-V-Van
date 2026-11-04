@@ -32,6 +32,7 @@
 import argparse
 import json
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -68,6 +69,54 @@ def _scp_from(remote, local, timeout=25):
     return subprocess.run(["scp", "-i", KEY, "-o", "StrictHostKeyChecking=no",
                            f"{DRONE}:{remote}", str(local)],
                           capture_output=True, text=True, timeout=timeout)
+
+
+class VideoStream:
+    """TCP 长连接收帧（机上 vstream.py 推）。
+
+    为什么不用 scp 连续拉：scp 每帧新建 SSH 连接，Windows 侧 0.5 秒/次，
+    实测只有 1.5 fps。走长连接实测 10.4 fps。
+    """
+
+    def __init__(self, host=DRONE_IP, port=8890):
+        self.sock = socket.create_connection((host, port), timeout=5)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.latest = None
+        self.count = 0
+        self.alive = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _recv(self, n):
+        buf = b""
+        while len(buf) < n:
+            b = self.sock.recv(n - len(buf))
+            if not b:
+                raise ConnectionError("closed")
+            buf += b
+        return buf
+
+    def _loop(self):
+        import numpy as np
+        while self.alive:
+            try:
+                ln = struct.unpack(">I", self._recv(4))[0]
+                if ln > 4_000_000:
+                    raise ConnectionError("bad length")
+                data = self._recv(ln)
+            except Exception:
+                self.alive = False
+                return
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                self.latest = img
+                self.count += 1
+
+    def close(self):
+        self.alive = False
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 class Link:
@@ -151,6 +200,8 @@ class FlyDemo(Demo):
         self.manual = (0.0, 0.0, 0.0, 0.0)
         self.manual_until = 0.0
         self.arrive = {"active": False, "ok": 0, "t0": 0.0}
+        self.video_mode = False       # M 键切换：连续刷新的低分辨率画面
+        self.vstream = None           # TCP 视频流（第一次按 M 时建）
         self._stop = False
         threading.Thread(target=self._manual_loop, daemon=True).start()
 
@@ -242,11 +293,53 @@ class FlyDemo(Demo):
         except Exception as e:
             print(f"  ✗ 存档失败: {type(e).__name__}: {e}")
 
-    def tick_arrive(self):
-        """主循环里每帧调一次：判断飞到了没有，到了就重拍。
+    def toggle_video(self):
+        """M 键：切"视频模式"（连续刷新的低分辨率画面）↔ 精细模式。
 
-        为什么不做成阻塞等待：阻塞 15 秒画面会冻住，看不到进度也没法中止。
+        为什么要切：YUYV 全分辨率下相机 1.5 s 才出一帧，手动飞根本没法用。
+        视频模式把相机切到 MJPG + 缩一半（960×540, 120 KB），实测 ~6 fps。
+        代价：边缘会糊（11 px vs 5 px），所以**精细瞄准时一定要按 M 切回来**。
         """
+        self.video_mode = not self.video_mode
+        mode = "video" if self.video_mode else "fine"
+        r = _ssh([f"echo {mode} > /tmp/cpmv_mode"])
+        if r.returncode != 0:
+            print(f"  ✗ 切换失败：{r.stderr.strip()[:80]}")
+            self.video_mode = not self.video_mode
+            return
+        print(f"\n★ M：{'视频模式（连续刷新，~6 fps，画面略糊）' if self.video_mode else '精细模式（1.5 s/帧，最清晰）'}")
+        if not self.video_mode:
+            # 切回精细：相机要重开（YUYV 首帧要 10 秒），先给个提示
+            print("  正在切回精细模式，相机重开约 10 秒…")
+            time.sleep(11)
+            self.refresh()
+
+    def video_tick(self):
+        """视频模式：显示 TCP 流里最新的一帧（不做检测，只为看得见）。"""
+        if self.vstream is None or not self.vstream.alive:
+            try:
+                self.vstream = VideoStream()
+            except Exception as e:
+                print(f"  ✗ 连不上视频流（vstream 起了吗？）{e}")
+                self.video_mode = False
+                return
+        img = self.vstream.latest
+        if img is None:
+            return
+        vw, vh = self.view_size
+        view = cv2.resize(img, (vw, vh), interpolation=cv2.INTER_LINEAR)
+        cv2.putText(view, "视频模式（M 切回精细）  WASD/RF/QE 手动  L 降落  X 退出",
+                    (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        st = self.link.status
+        if st:
+            d = st.get("dist")
+            line = (f"{st.get('mode', '?')} armed={st.get('armed')} 离目标 {d:.2f} m"
+                    if d is not None else st.get("mode", "?"))
+            cv2.putText(view, line, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                        (120, 255, 120) if st.get("live") else (200, 200, 120), 2)
+        cv2.imshow("cpmv-fly", view)
+
+    def tick_arrive(self):
         a = self.arrive
         if not a["active"]:
             return
@@ -378,11 +471,15 @@ def main():
 
     try:
         while True:
-            demo.tick_arrive()        # 非阻塞：判断飞到了没有，到了自动重拍
-            if demo.dirty:
-                cv2.imshow("cpmv-fly", demo.render())
-                demo.dirty = False
-            k = cv2.waitKey(20) & 0xFF
+            if demo.video_mode:
+                demo.video_tick()          # 视频模式：连续刷新，不做检测
+                k = cv2.waitKey(1) & 0xFF
+            else:
+                demo.tick_arrive()        # 非阻塞：判断飞到了没有，到了自动重拍
+                if demo.dirty:
+                    cv2.imshow("cpmv-fly", demo.render())
+                    demo.dirty = False
+                k = cv2.waitKey(20) & 0xFF
 
             if k == ord("x"):
                 print("\n★ X：停发设定点，飞机保持悬停（留给文豪）")
@@ -409,6 +506,8 @@ def main():
             elif k == ord("n"):
                 print("  拉新帧…")
                 demo.refresh()
+            elif k == ord("m"):
+                demo.toggle_video()
             elif k == ord("v"):
                 demo.show_win = not demo.show_win
                 demo.dirty = True
