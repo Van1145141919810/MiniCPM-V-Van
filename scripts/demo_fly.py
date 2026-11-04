@@ -148,6 +148,7 @@ class FlyDemo(Demo):
         self.frame_info = None
         self.manual = (0.0, 0.0, 0.0, 0.0)
         self.manual_until = 0.0
+        self.arrive = {"active": False, "ok": 0, "t0": 0.0}
         self._stop = False
         threading.Thread(target=self._manual_loop, daemon=True).start()
 
@@ -177,6 +178,10 @@ class FlyDemo(Demo):
     def fire(self):
         if not self.sel:
             return
+        if self.arrive["active"]:
+            # 上一段还没飞完就再按回车 → 忽略，避免连发两条位移
+            print("  ⏳ 上一段还在飞，先等它到位")
+            return
         c = self.sel["cmd"]
         if c.arrived:
             print("  ⏸ 已到位，不发送")
@@ -191,13 +196,30 @@ class FlyDemo(Demo):
         print(f"  → UDP step 前{c.forward:+.2f} 左{c.left:+.2f} 上{c.up:+.2f}")
         super().fire()                       # 存 record_*.json（给 Jev 用）
         if self.live:
-            # 等它真的停稳再重拍：固定 sleep 会拍到运动模糊的中间帧
-            print("  等飞机到位…")
-            ok, d = self.link.wait_arrive(timeout=15.0, tol=0.20)
-            if d is not None:
-                print(f"  {'✓ 已到位' if ok else '⚠ 超时'}（离目标 {d:.2f} m）")
-            else:
-                print("  ⚠ 没收到状态回传（执行器是不是没起？）")
+            # **非阻塞**：只登记"在等到位"，主循环继续转（画面不冻）
+            self.arrive = {"active": True, "ok": 0, "t0": time.time()}
+
+    def tick_arrive(self):
+        """主循环里每帧调一次：判断飞到了没有，到了就重拍。
+
+        为什么不做成阻塞等待：阻塞 15 秒画面会冻住，看不到进度也没法中止。
+        """
+        a = self.arrive
+        if not a["active"]:
+            return
+        st = self.link.status
+        d = st.get("dist") if st else None
+        if d is not None and d < 0.20:
+            a["ok"] += 1
+        else:
+            a["ok"] = 0
+        if a["ok"] >= 3:                       # 连续 3 次（≈0.6 s）都到位才算停稳
+            print(f"  ✓ 已到位（离目标 {(d or 0):.2f} m），拉新帧")
+            a["active"] = False
+            self.refresh()
+        elif time.time() - a["t0"] > 15.0:
+            print(f"  ⚠ 等位超时（离目标 {d if d is not None else '?'} m），照样拉一帧")
+            a["active"] = False
             self.refresh()
 
     def render(self):
@@ -313,6 +335,7 @@ def main():
 
     try:
         while True:
+            demo.tick_arrive()        # 非阻塞：判断飞到了没有，到了自动重拍
             if demo.dirty:
                 cv2.imshow("cpmv-fly", demo.render())
                 demo.dirty = False
