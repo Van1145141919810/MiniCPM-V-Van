@@ -69,10 +69,28 @@ def _scp_from(remote, local, timeout=25):
 
 
 class Link:
-    """UDP 发送端：所有控制指令走这里，延迟 <5 ms。"""
+    """UDP 双向：指令发出去，状态收回来。
+
+    收状态干什么：按回车后要等飞机**真的停稳**再拉新帧，
+    否则拍到的是运动模糊的中间帧（固定 sleep(2.2s) 飞 3 米根本不够）。
+    """
 
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.status = None            # 执行器回传的最新状态
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.rx.bind(("0.0.0.0", PORT + 1))     # 8851
+        self.rx.settimeout(0.5)
+        threading.Thread(target=self._rx_loop, daemon=True).start()
+
+    def _rx_loop(self):
+        while True:
+            try:
+                data, _ = self.rx.recvfrom(2048)
+                self.status = json.loads(data.decode())
+            except Exception:
+                continue
 
     def send(self, **kw):
         # seq 用毫秒时间戳：两边重启都不会撞号（踩过：自增计数器会在机端重启后失效）
@@ -84,6 +102,24 @@ class Link:
         except Exception as e:
             print(f"  ✗ UDP 发送失败 {e}")
             return False
+
+    def wait_arrive(self, timeout=15.0, tol=0.20):
+        """等到"离目标 < tol 米"连续 3 次（≈0.3 s）才认为停稳。"""
+        t0 = time.time()
+        ok = 0
+        last = None
+        while time.time() - t0 < timeout:
+            st = self.status
+            if st and st.get("dist") is not None:
+                last = st["dist"]
+                if last < tol:
+                    ok += 1
+                    if ok >= 3:
+                        return True, last
+                else:
+                    ok = 0
+            time.sleep(0.1)
+        return False, last
 
 
 def pull_frame():
@@ -141,18 +177,27 @@ class FlyDemo(Demo):
     def fire(self):
         if not self.sel:
             return
-        super().fire()                       # 存 record_*.json（给 Jev 用）
         c = self.sel["cmd"]
         if c.arrived:
             print("  ⏸ 已到位，不发送")
             return
+        # ★ 先发指令，再存 JSON：
+        #   super().fire() 里要调 VLM（1.5~2.5 秒），如果先存再发，
+        #   按下回车后要等两秒飞机才动。飞控响应比存档重要。
         self.link.send(type="step",
                        dx=round(c.forward, 3),
                        dy=round(c.left, 3),
                        dz=round(c.up, 3))
         print(f"  → UDP step 前{c.forward:+.2f} 左{c.left:+.2f} 上{c.up:+.2f}")
+        super().fire()                       # 存 record_*.json（给 Jev 用）
         if self.live:
-            time.sleep(2.2)                  # 等飞机稳定再重拍
+            # 等它真的停稳再重拍：固定 sleep 会拍到运动模糊的中间帧
+            print("  等飞机到位…")
+            ok, d = self.link.wait_arrive(timeout=15.0, tol=0.20)
+            if d is not None:
+                print(f"  {'✓ 已到位' if ok else '⚠ 超时'}（离目标 {d:.2f} m）")
+            else:
+                print("  ⚠ 没收到状态回传（执行器是不是没起？）")
             self.refresh()
 
     def render(self):
@@ -163,6 +208,14 @@ class FlyDemo(Demo):
             color = (0, 255, 0) if (age is not None and age < 3) else (0, 0, 255)
             cv2.putText(view, txt, (view.shape[1] - 190, 26),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+        # 执行器回传的状态：模式 / 解锁 / 离目标多远
+        st = self.link.status
+        if st:
+            d = st.get("dist")
+            line = (f"{st.get('mode', '?')}  armed={st.get('armed')}  "
+                    f"离目标 {d:.2f} m" if d is not None else st.get("mode", "?"))
+            cv2.putText(view, line, (10, 64), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6, (120, 255, 120) if st.get("live") else (200, 200, 120), 2)
         return view
 
 
