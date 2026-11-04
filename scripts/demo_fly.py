@@ -211,6 +211,14 @@ def main():
     print("\n双击框→回车 | WASD/RF/QE 手动 | L 降落 | X 悬停退出 | N 重拍 | Esc 取消")
 
     def on_mouse(event, x, y, flags, param):
+        # 双击会产生 3 个事件（DOWN、DOWN、DBLCLK），不合并就会刷屏，
+        # 让人看不清"到底锁没锁上"。这里按"位置+时间"去重。
+        now = time.time()
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if now - on_mouse.last[0] < 0.4 and \
+               abs(x - on_mouse.last[1]) < 5 and abs(y - on_mouse.last[2]) < 5:
+                return
+            on_mouse.last = (now, x, y)
         try:
             if event == cv2.EVENT_LBUTTONDOWN:
                 demo.select(x, y)
@@ -237,6 +245,7 @@ def main():
         except Exception:
             import traceback
             traceback.print_exc()
+    on_mouse.last = (0.0, 0, 0)
 
     cv2.namedWindow("cpmv-fly", cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback("cpmv-fly", on_mouse)
@@ -247,6 +256,7 @@ def main():
         ord("r"): (0, 0, 0.4, 0), ord("f"): (0, 0, -0.4, 0),
         ord("q"): (0, 0, 0, 0.5), ord("e"): (0, 0, 0, -0.5),
     }
+    LAND_T = [0.0]          # 第一次按 L 的时刻（再按一次才执行）
 
     try:
         while True:
@@ -260,12 +270,17 @@ def main():
                 link.send(type="exit")
                 break
             elif k == ord("l"):
-                print("\n★ L：原地降落")
-                if input("  确认降落？(yes): ").strip().lower() == "yes":
+                # ★ 不用 input()：那会把画面卡住、焦点跳到命令行，真飞时很危险。
+                # 改成"3 秒内再按一次 L"确认，全程待在画面里。
+                now = time.time()
+                if now - LAND_T[0] < 3.0:
+                    print("\n★ L 确认：原地降落 AUTO.LAND")
                     link.send(type="land")
-                    print("  已下发 AUTO.LAND")
                     break
-                print("  已取消")
+                LAND_T[0] = now
+                demo.flash = "★ 再按一次 L 确认降落（3 秒内）"
+                demo.dirty = True
+                print("\n★ L：再按一次 L 确认降落（3 秒内有效）")
             elif k in (13, 10):
                 demo.fire()
                 demo.dirty = True
