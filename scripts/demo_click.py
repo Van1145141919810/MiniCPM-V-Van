@@ -36,7 +36,7 @@ from mcpv import config as C                            # noqa: E402
 from mcpv.aim import Aimer                              # noqa: E402
 from mcpv.cv import find_candidates, imread_unicode     # noqa: E402
 from mcpv.windows import find_windows                   # noqa: E402
-from mcpv.scene import describe_target                  # noqa: E402
+from mcpv.scene import describe_target, describe_marker  # noqa: E402
 from mcpv.report import make_record, save_record        # noqa: E402
 
 MAX_W, MAX_H = 1400, 900
@@ -128,17 +128,24 @@ class Demo:
         patch = cv2.resize(patch if patch.size else self.img, (384, 384),
                            interpolation=cv2.INTER_LANCZOS4)
         try:
-            scene = describe_target(patch)
+            if self.sel["kind"] == "dot":
+                scene = describe_marker(patch)      # 红点：判是不是标记
+            else:
+                scene = describe_target(patch)      # 窗户/任意点：判是不是窗
         except Exception as e:
-            scene = {"window_state": "unknown", "glare": "unknown",
-                     "error": f"{type(e).__name__}: {e}"}
+            scene = {"error": f"{type(e).__name__}: {e}"}
         sel = {k: v for k, v in self.sel.items() if k not in ("cmd", "armed")}
         h, w = self.img.shape[:2]
         rec = make_record(str(self.files[self.idx % len(self.files)]),
                           (w, h), sel, self.sel["cmd"], scene)
         path = save_record(rec)
-        self.flash = (f"已发送  窗={scene.get('window_state')} "
-                      f"反光={scene.get('glare')}  → {path.name}")
+        if self.sel["kind"] == "dot":
+            verdict = {"A": "是标记", "B": "不是标记", "?": "没看懂"}.get(
+                scene.get("marker"), scene.get("marker"))
+            self.flash = f"已发送  红点判定={verdict}  → {path.name}"
+        else:
+            self.flash = (f"已发送  窗={scene.get('window_state')} "
+                          f"反光={scene.get('glare')}  → {path.name}")
         print(f"  ▶ 发送: {self.sel['cmd'].to_dict()}")
         print(f"  ▶ 语义: {scene}")
         print(f"  ▶ 已存: {path}")

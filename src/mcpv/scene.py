@@ -61,3 +61,20 @@ def describe_target(crop_bgr: np.ndarray, want_note: bool = False) -> dict:
         "raw": f"窗户={a0[:8]} / 开合={a1[:10]} / 反光={a2[:10]}",
         "elapsed_s": round(dt0 + dt1 + dt2, 1),
     }
+
+
+def describe_marker(crop_bgr: np.ndarray) -> dict:
+    """红点专用：这块区域中心的红物体，是标记还是别的红东西。
+
+    和 describe_target 分开，因为问题完全不同：
+    窗户问“开没开”，红点问“是不是标记”。
+    """
+    from . import config as C
+    from .vlm import parse_verdict
+
+    ans, dt = ask_crop(crop_bgr, C.VLM_PROMPT)
+    return {
+        "marker": parse_verdict(ans),      # A=标记 / B=其他 / ?=没看懂
+        "raw": ans[:60],
+        "elapsed_s": round(dt, 1),
+    }
