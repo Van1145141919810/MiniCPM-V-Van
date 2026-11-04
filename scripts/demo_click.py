@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from mcpv import config as C                            # noqa: E402
 from mcpv.aim import Aimer                              # noqa: E402
 from mcpv.cv import find_candidates, imread_unicode     # noqa: E402
-from mcpv.windows import find_windows                   # noqa: E402
+from mcpv.windows import find_windows, estimate_range   # noqa: E402
 from mcpv.scene import describe_target, describe_marker  # noqa: E402
 from mcpv.report import make_record, save_record        # noqa: E402
 
@@ -84,6 +84,8 @@ class Demo:
         key = p.name
         if key in self.cache:                       # 缓存命中：不重算
             self.win_boxes, self.dot_cands = self.cache[key]
+            self.win_range, _n, _s = estimate_range(
+                self.win_boxes, self.aim.fx, w, C.WINDOW_REAL_W_M)
             self.dot_boxes = [self._tight(c) for c in self.dot_cands]
             print(f"[{key}] 缓存命中：窗框 {len(self.win_boxes)}，"
                   f"红点候选 {len(self.dot_cands)}")
@@ -102,6 +104,13 @@ class Demo:
         self.dot_cands = find_candidates(self.img)[:C.DISPLAY_CANDIDATES]
         self.dot_boxes = [self._tight(c) for c in self.dot_cands]
         self.cache[key] = (self.win_boxes, self.dot_cands)   # 存缓存
+        self.win_range, n_used, spread = estimate_range(
+            self.win_boxes, self.aim.fx, w, C.WINDOW_REAL_W_M)
+        if self.win_range:
+            print(f"      整帧估距 {self.win_range:.1f} m"
+                  f"（用了 {n_used} 个框，离散度 {spread:.2f}）")
+        else:
+            print(f"      整帧估距不可信（{n_used} 个合格框），只用固定步长")
         ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
         print(f"\n[{p.name}] {w}x{h}  窗框 {len(self.win_boxes)} 个，"
               f"红点候选 {len(self.dot_boxes)} 个（计算 {ms:.0f} ms）")
@@ -133,9 +142,8 @@ class Demo:
                                 c.diameter_px, C.MARKER_REAL_M, self.aim.fx)
                         break
             else:
-                bw = hit[1][2]
-                if bw > 8:
-                    rng = self.aim.range_from_width(bw, C.WINDOW_REAL_W_M, self.aim.fx)
+                # 窗户：不听单个框的，用整帧所有窗框的中位数（抗"窗+墙连成一块"）
+                rng = getattr(self, "win_range", None)
         if rng is not None and not (1.0 < rng < C.MAX_RANGE_M):
             rng = None
         cmd = self.aim.command(cu, cvv, step_m=C.CLICK_STEP_M,

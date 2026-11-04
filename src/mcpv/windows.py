@@ -67,3 +67,42 @@ def find_windows(bgr: np.ndarray,
         if len(keep) >= max_boxes:
             break
     return keep
+
+
+def estimate_range(boxes, f_px, img_w, real_w=2.0,
+                   aspect=(0.35, 2.2), w_frac=(0.02, 0.35)):
+    """从一帧里的多个窗框估计"这面墙大概多远"。
+
+    为什么不拿单个框算：
+        一个框可能把窗+墙连成一块（实测 win01 出现 645x202、长宽比 3.2 的框，
+        按 2 m 反算得 10 m，而实际至少 60 m）。单个框一旦错，距离就错。
+
+    做法：
+        1. 先筛掉"不像一扇窗"的框（长宽比、占图比例）
+        2. 每个合格框算一个 Z = f * 实物宽 / 框宽
+        3. 取中位数（抗一两个坏框）
+        4. 用 MAD/中位数 衡量离散度，>0.35 判定为"不可信"
+
+    返回 (Z 或 None, 用到的框数, 离散度)
+    """
+    import statistics
+    cands = []
+    for (x, y, bw, bh) in boxes:
+        if bh <= 0:
+            continue
+        ar = bw / float(bh)
+        if ar < aspect[0] or ar > aspect[1]:
+            continue
+        if not (w_frac[0] * img_w <= bw <= w_frac[1] * img_w):
+            continue
+        cands.append(f_px * real_w / bw)
+
+    if len(cands) < 3:
+        return None, len(cands), None
+
+    med = statistics.median(cands)
+    mad = statistics.median([abs(c - med) for c in cands])
+    spread = mad / med if med > 0 else 1.0
+    if spread > 0.35:
+        return None, len(cands), spread
+    return med, len(cands), spread
