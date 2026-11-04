@@ -45,6 +45,8 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from demo_click import Demo, wheel_delta                      # noqa: E402
+from mcpv.scene import describe_marker, describe_target        # noqa: E402
+from mcpv.report import make_record, save_record               # noqa: E402
 
 DRONE = "visbot@192.168.2.20"
 DRONE_IP = "192.168.2.20"
@@ -194,10 +196,51 @@ class FlyDemo(Demo):
                        dy=round(c.left, 3),
                        dz=round(c.up, 3))
         print(f"  → UDP step 前{c.forward:+.2f} 左{c.left:+.2f} 上{c.up:+.2f}")
-        super().fire()                       # 存 record_*.json（给 Jev 用）
+        # ★ 存档放后台线程：VLM 要 1.5~2.5 秒，如果同步做，
+        #   这段时间画面冻住、WASD 也按不动 —— 真飞时是不能接受的。
+        #   先把要用的东西**拷一份**再交给线程，避免它和 refresh() 抢 self.img。
+        cu, cvv = self.sel["point"]
+        half = 200
+        x0, y0 = max(0, int(cu - half)), max(0, int(cvv - half))
+        x1 = min(self.img.shape[1], int(cu + half))
+        y1 = min(self.img.shape[0], int(cvv + half))
+        patch = self.img[y0:y1, x0:x1].copy()
+        if patch.size:
+            patch = cv2.resize(patch, (384, 384), interpolation=cv2.INTER_LANCZOS4)
+        sel = {k: v for k, v in self.sel.items() if k not in ("cmd", "armed")}
+        img_path = str(self.files[self.idx % len(self.files)])
+        imgsize = (self.img.shape[1], self.img.shape[0])
+        kind = self.sel["kind"]
+        threading.Thread(target=self._save_bg, daemon=True,
+                         args=(patch, sel, c, img_path, imgsize, kind)).start()
         if self.live:
             # **非阻塞**：只登记"在等到位"，主循环继续转（画面不冻）
             self.arrive = {"active": True, "ok": 0, "t0": time.time()}
+
+    def _save_bg(self, patch, sel, cmd, img_path, imgsize, kind):
+        """后台存档：调 VLM + 写 record JSON。不碰 self.img，只用自己的副本。"""
+        try:
+            if patch.size:
+                scene = (describe_marker(patch) if kind == "dot"
+                         else describe_target(patch))
+            else:
+                scene = {"error": "crop empty"}
+        except Exception as e:
+            scene = {"error": f"{type(e).__name__}: {e}"}
+        try:
+            rec = make_record(img_path, imgsize, sel, cmd, scene)
+            path = save_record(rec)
+            print(f"  ▶ 语义(后台): {scene}")
+            print(f"  ▶ 已存: {path}")
+            if kind == "dot":
+                v = {"A": "是标记", "B": "不是标记", "?": "没看懂"}.get(
+                    scene.get("marker"), scene.get("marker"))
+                self.flash = f"已发送  红点判定={v}  → {path.name}"
+            else:
+                self.flash = (f"已发送  窗={scene.get('window_state')} "
+                              f"反光={scene.get('glare')}  → {path.name}")
+        except Exception as e:
+            print(f"  ✗ 存档失败: {type(e).__name__}: {e}")
 
     def tick_arrive(self):
         """主循环里每帧调一次：判断飞到了没有，到了就重拍。
@@ -374,6 +417,9 @@ def main():
                 link.send(type="vel", vbx=0, vby=0, vz=0, yr=0)
                 print("  ⏹ 停")
             elif k in MANUAL:
+                # 手动接管 = 放弃"自动等到位重拍"：你已经自己飞了，
+                # 再把画面换成"自动判定到位"的那张会误导你。
+                demo.arrive["active"] = False
                 demo.nudge(*MANUAL[k])
                 print(f"  手动 {MANUAL[k]}")
     finally:
