@@ -151,11 +151,52 @@ class Demo:
         self.sel = {"kind": kind, "point": (cu, cvv), "cmd": cmd, "armed": False}
         print(f"  预选 {kind} @({cu:.0f},{cvv:.0f})  {cmd.describe()}")
 
+    def _crop(self, point, half=200):
+        cu, cvv = point
+        h, w = self.img.shape[:2]
+        x0, y0 = max(0, int(cu - half)), max(0, int(cvv - half))
+        x1, y1 = min(w, int(cu + half)), min(h, int(cvv + half))
+        p = self.img[y0:y1, x0:x1]
+        if p.size == 0:
+            p = self.img
+        return cv2.resize(p, (384, 384), interpolation=cv2.INTER_LANCZOS4)
+
     def arm(self):
-        if self.sel:
-            self.sel["armed"] = True
-            self.flash = "已锁定：按 [回车] 发送，[Esc] 取消"
-            print(f"  ★ 锁定 {self.sel['kind']}  → {self.sel['cmd'].describe()}")
+        if not self.sel:
+            return
+        self.sel["armed"] = True
+
+        # 红点：锁定时先让 VLM 判一次"是不是标记"
+        # 只有判 A 才用 0.20 m 算精确距离、给小步长；判 B 退回保守大步长
+        if self.sel["kind"] == "dot":
+            try:
+                v = describe_marker(self._crop(self.sel["point"]))
+            except Exception as e:
+                v = {"marker": "?", "raw": f"{type(e).__name__}: {e}"}
+            self.sel["marker"] = v.get("marker")
+            # 找"被选中的那个候选"，不是固定取第一个
+            cu, cvv = self.sel["point"]
+            cand = min(self.dot_cands,
+                       key=lambda c: (c.cx - cu) ** 2 + (c.cy - cvv) ** 2)
+            if v.get("marker") == "A" and cand.diameter_px > 3:
+                rng = self.aim.range_from_size(
+                    cand.diameter_px, C.MARKER_REAL_M, self.aim.fx)
+                if 0.8 < rng < C.MAX_RANGE_M:
+                    self.sel["cmd"] = self.aim.command(
+                        self.sel["point"][0], self.sel["point"][1],
+                        step_m=C.CLICK_STEP_M, distance_m=rng,
+                        standoff_m=C.CLICK_STANDOFF_M)
+                    self.flash = (f"已锁定·确认是标记  距离约 {rng:.1f} m，"
+                                  f"按 [回车] 发送")
+                else:
+                    self.flash = f"标记已确认但估距异常({rng:.1f}m)，用保守步长"
+            else:
+                self.flash = "⚠ 这不像标记（VLM 判 B），用保守大步长；可用 Esc 取消"
+            print(f"  ★ 锁定 dot  VLM={v.get('marker')}  → {self.sel['cmd'].describe()}")
+            return
+
+        self.flash = "已锁定：按 [回车] 发送，[Esc] 取消"
+        print(f"  ★ 锁定 {self.sel['kind']}  → {self.sel['cmd'].describe()}")
 
     def fire(self):
         if not self.sel or not self.sel["armed"]:
