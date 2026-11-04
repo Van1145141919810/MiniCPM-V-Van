@@ -77,6 +77,8 @@ class Demo:
         self.dot_boxes = []
         self.sel = None        # {"kind","rect","point","cmd","armed"}
         self.cache = {}        # 文件名 -> (win_boxes, dot_cands)，避免来回切图重复算
+        self.dirty = True      # True 才重绘：每帧都 resize 会挤掉鼠标事件
+        self.last_click = None # 屏幕上显示最后一次点击，便于确认事件有没有到
         self.flash = ""
 
     # ---------- 载入 ----------
@@ -124,6 +126,7 @@ class Demo:
         else:
             print(f"      整帧估距不可信（{n_used} 个合格框），只用固定步长")
         self.sel = None
+        self.dirty = True
 
     @staticmethod
     def _tight(c):
@@ -158,6 +161,7 @@ class Demo:
         cmd = self.aim.command(cu, cvv, step_m=C.CLICK_STEP_M,
                                distance_m=rng, standoff_m=C.CLICK_STANDOFF_M)
         self.sel = {"kind": kind, "point": (cu, cvv), "cmd": cmd, "armed": False}
+        self.last_click = (int(sx), int(sy))
         print(f"  预选 {kind} @({cu:.0f},{cvv:.0f})  {cmd.describe()}")
 
     def _crop(self, point, half=200):
@@ -308,6 +312,11 @@ class Demo:
         if self.flash:
             cv2.putText(view, self.flash, (10, view.shape[0] - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.58, (60, 220, 255), 2)
+        if self.last_click:
+            # 只要这行在变，就说明鼠标事件是通的
+            cv2.putText(view, f"last click {self.last_click}",
+                        (view.shape[1] - 240, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 220, 255), 2)
         return view
 
 
@@ -318,32 +327,52 @@ def main():
     demo.load()
 
     def on_mouse(event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            demo.select(x, y)
-        elif event == cv2.EVENT_LBUTTONDBLCLK:
-            demo.arm()
+        # 每次事件都打一行：这样"点了没反应"能立刻区分是
+        #  (a) 事件压根没到窗口，还是 (b) 到了但内部抛了异常
+        try:
+            if event == cv2.EVENT_LBUTTONDOWN:
+                print(f"[mouse] 左键 ({x},{y})")
+                demo.select(x, y)
+                demo.dirty = True
+            elif event == cv2.EVENT_LBUTTONDBLCLK:
+                print(f"[mouse] 双击 ({x},{y})")
+                demo.arm()
+                demo.dirty = True
+        except Exception:
+            import traceback
+            print("[mouse] ★ 回调里出错（就是它让点击看起来没反应）：")
+            traceback.print_exc()
+
 
     cv2.namedWindow("click-to-fly", cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback("click-to-fly", on_mouse)
 
     while True:
-        cv2.imshow("click-to-fly", demo.render())
+        # 只在状态变化时重绘：每帧都 resize 4096 宽的大图会挤掉鼠标消息
+        if demo.dirty:
+            cv2.imshow("click-to-fly", demo.render())
+            demo.dirty = False
         k = cv2.waitKey(20) & 0xFF
         if k == ord("q"):            # 退出（等价于关窗口）
             break
         elif k in (13, 10):          # Enter = 发送
             demo.fire()
+            demo.dirty = True
         elif k == 27:                # Esc = 取消选中
             demo.sel = None
+            demo.dirty = True
         elif k == ord("n"):          # 下一张
             demo.idx += 1
             demo.load()
+            demo.dirty = True
         elif k == ord("p"):          # 上一张
             demo.idx -= 1
             demo.load()
+            demo.dirty = True
         elif k == ord("v"):          # v = view，开关窗户框
             # ★ 不要用 W：W/A/S/D 是文豪手动段的前后左右，演示中途按错就撞了
             demo.show_win = not demo.show_win
+            demo.dirty = True
     cv2.destroyAllWindows()
     return 0
 
