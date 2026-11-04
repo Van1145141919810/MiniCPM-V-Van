@@ -33,6 +33,7 @@ class MoveCommand:
     distance_m: float | None = None   # 如果估出了目标距离
     yaw_deg: float = 0.0              # 建议机头偏转（正 = 左转）
     arrived: bool = False             # 已经够近，不该再飞
+    range_unknown: bool = True        # 距离没估出来（单目看不到深度）
 
     def describe(self) -> str:
         def fmt(v, pos, neg):
@@ -43,6 +44,8 @@ class MoveCommand:
         s = "  ".join(parts)
         if self.distance_m:
             s += f"   （目标距离约 {self.distance_m:.1f} m）"
+        elif self.range_unknown:
+            s += "   （距离未知，按固定步长走）"
         if self.arrived:
             s += "   ★ 已到位，建议停"
         return s
@@ -153,7 +156,8 @@ class Aimer:
         return MoveCommand(forward=float(d[0]), left=float(d[1]), up=float(d[2]),
                            distance_m=distance_m,
                            yaw_deg=math.degrees(math.atan2(n[1], n[0])),
-                           arrived=arrived)
+                           arrived=arrived,
+                           range_unknown=(distance_m is None))
 
     def project_hint(self, u: float, v: float, step_m: float) -> tuple[int, int]:
         """把这个位移在画面上画出来：返回位移终点的像素坐标（仅用于可视化）。"""

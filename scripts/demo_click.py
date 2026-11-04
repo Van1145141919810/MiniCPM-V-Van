@@ -100,6 +100,7 @@ class Demo:
         key = p.name
         if key in self.cache:                       # 缓存命中：不重算
             self.win_boxes, self.dot_cands = self.cache[key]
+            self.facade_box = self._union_box(self.win_boxes)
             self.win_range, _n, _s = estimate_range(
                 self.win_boxes, self.aim.fx, w, C.WINDOW_REAL_W_M)
             self.dot_boxes = [self._tight(c) for c in self.dot_cands]
@@ -120,6 +121,7 @@ class Demo:
         self.dot_cands = find_candidates(self.img)[:C.DISPLAY_CANDIDATES]
         self.dot_boxes = [self._tight(c) for c in self.dot_cands]
         self.cache[key] = (self.win_boxes, self.dot_cands)   # 存缓存
+        self.facade_box = self._union_box(self.win_boxes)    # 立面外接框
         self.win_range, n_used, spread = estimate_range(
             self.win_boxes, self.aim.fx, w, C.WINDOW_REAL_W_M)
 
@@ -164,9 +166,9 @@ class Demo:
                 # 窗户：不听单个框的，用整帧所有窗框的中位数（抗"窗+墙连成一块"）
                 rng = getattr(self, "win_range", None)
         else:
-            # 点空白（没有框）：一样适用整帧估距。
-            # 你点的那面墙离你多远，和你点的是不是框没关系。
-            rng = getattr(self, "win_range", None)
+            # 点空白：只有在"立面区域"里才敢用整帧估距；
+            # 点到天空/地面就报未知（单目没有那部分的深度）。
+            rng = getattr(self, "win_range", None) if self._in_facade(u, v) else None
         if rng is not None and not (1.0 < rng < C.MAX_RANGE_M):
             rng = None
         cmd = self.aim.command(cu, cvv, step_m=C.CLICK_STEP_M,
@@ -286,6 +288,33 @@ class Demo:
         x0 = min(max(0.0, cx - cw / 2), W - cw)
         y0 = min(max(0.0, cy - ch / 2), H - ch)
         return x0, y0, k, k, cw, ch
+
+    @staticmethod
+    def _union_box(boxes):
+        """所有窗框并起来的外接框 ≈ 立面区域；一个框都没有就返回 None。"""
+        if not boxes:
+            return None
+        x0 = min(b[0] for b in boxes)
+        y0 = min(b[1] for b in boxes)
+        x1 = max(b[0] + b[2] for b in boxes)
+        y1 = max(b[1] + b[3] for b in boxes)
+        return (x0, y0, x1, y1)
+
+    def _in_facade(self, u, v, margin=0.6, min_pad=60):
+        """这个点离"某个窗框"够近吗？够近才认为它落在那面墙上。
+
+        为什么不用"所有窗框的外接框"：窗框散布整张图时，外接框≈整张图，
+        点天空也会被判在立面内，于是照样显示同一个距离（用户实测发现的）。
+
+        判据：把每个窗框各自外扩（框尺寸的 margin 倍，至少 min_pad 像素），
+        点落在任意一个外扩框里，就算"在这面墙附近"。
+        """
+        for (x, y, w, h) in getattr(self, "win_boxes", []):
+            px = max(min_pad, w * margin)
+            py = max(min_pad, h * margin)
+            if (x - px) <= u <= (x + w + px) and (y - py) <= v <= (y + h + py):
+                return True
+        return False
 
     def view_to_image(self, vx, vy):
         """视口坐标 → 原图坐标（点击/缩放都要用）。"""
