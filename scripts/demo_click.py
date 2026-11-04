@@ -65,6 +65,24 @@ def hit_test(x, y, dot_boxes, win_boxes, pad=HIT_PAD):
     return None
 
 
+def wheel_delta(flags):
+    """从 OpenCV 的 flags 里取滚轮增量（向上为正，一格约 +120）。
+
+    为什么不用 cv2.getMouseWheelDelta：
+        有的 OpenCV 版本没有这个函数（用户实测 AttributeError）。
+        老办法是取 flags 的高 16 位；Python 里可能是负数，
+        按 16 位有符号数还原一下。
+    """
+    fn = getattr(cv2, "getMouseWheelDelta", None)
+    if fn is not None:
+        try:
+            return fn(flags)
+        except Exception:
+            pass
+    raw = (int(flags) >> 16) & 0xFFFF
+    return raw - 0x10000 if raw >= 0x8000 else raw
+
+
 class Demo:
     def __init__(self, files):
         self.files = files
@@ -410,6 +428,7 @@ def main():
         f for f in C.SAMPLES_DIR.iterdir() if f.suffix.lower() == ".jpg")
     demo = Demo(files)
     demo.load()
+    print(f"Python: {sys.executable}")   # 一眼看出跑的是哪个环境（应为 mcpv）
 
     def on_mouse(event, x, y, flags, param):
         # 每次事件都打一行：这样"点了没反应"能立刻区分是
@@ -426,7 +445,7 @@ def main():
 
             elif event == cv2.EVENT_MOUSEWHEEL:
                 # 滚轮缩放（以光标为中心）：小框点不准时用这个放大
-                d = cv2.getMouseWheelDelta(flags)
+                d = wheel_delta(flags)
                 if d:
                     demo.zoom_at(1.25 if d > 0 else 0.8, x, y)
                     print(f"[mouse] 滚轮 {d:+d} → 放大 {demo.zoom:.2f}x")

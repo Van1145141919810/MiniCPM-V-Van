@@ -208,12 +208,30 @@ MiniCPM-V/
 
 ---
 
-## 环境
+## 环境（**统一用 mcpv 虚拟环境**）
+
+| 项 | 值 |
+|---|---|
+| Python | `C:\miniforge3\envs\mcpv\python.exe`（3.12.16） |
+| 已装 | `opencv 5.0.0` / `numpy 2.5.4` / `pillow 13.0.0` |
+| 不需要 | `torch` / `transformers`（推理走 Ollama，不在 Python 里） |
+| 模型 | `openbmb/minicpm-v4.7:1b`（Ollama，1.8 GB） |
+
+**所有启动入口已经写死这个解释器**，不用手动 activate：
+
+- `run_demo.cmd` / `run_click.cmd` / `run_scene.cmd`（内部 `set "PY=...mcpv\python.exe"`）
+- VS Code 任务与 F5 配置
+- 脚本启动时第一行会打印 `Python: ...`，**跑错环境一眼能看出来**
+
+如果要在终端里手动跑：
 
 ```powershell
-pip install -r requirements.txt
-ollama pull openbmb/minicpm-v4.7:1b     # 1.8 GB
+conda activate mcpv
+$env:PYTHONPATH="src"
+python scripts\demo_click.py
 ```
+
+> ⚠️ 别用 base：base 里也有 opencv，但版本不同，混着跑会出现"我这能跑你那不能跑"的怪问题。
 
 - 模型：`openbmb/minicpm-v4.7:1b`（Q4_K_M，约 1.8 GB，4 GB 显卡够用）
 - 服务：Ollama 跑在 `http://127.0.0.1:11434`

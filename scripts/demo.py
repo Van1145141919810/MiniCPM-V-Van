@@ -49,6 +49,7 @@ def main() -> int:
 
     print("=" * 78)
     print(f"MiniCPM-V 红点检测演示   共 {len(files)} 张图")
+    print(f"Python: {sys.executable}")          # 一眼看出跑的是哪个环境
     print(f"样本目录: {C.SAMPLES_DIR}")
     print(f"结果目录: {C.RESULTS_DIR}")
     print("=" * 78)
