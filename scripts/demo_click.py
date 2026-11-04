@@ -302,7 +302,7 @@ class Demo:
         foot = (f"[{self.files[self.idx % len(self.files)].name}] "
                 f"{self.idx + 1}/{len(self.files)}   "
                 f"绿框=窗户({len(self.win_boxes)})  黄框=红点候选({len(self.dot_cands)})   "
-                f"单击=预选 双击=锁定 回车=发送 Esc=取消 n/p=切图 w=窗框 q=退出")
+                f"单击=预选 双击=锁定 回车=发送 Esc=取消 n/p=切图 v=窗框")
         cv2.putText(view, foot, (10, view.shape[0] - 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
         if self.flash:
@@ -329,22 +329,20 @@ def main():
     while True:
         cv2.imshow("click-to-fly", demo.render())
         k = cv2.waitKey(20) & 0xFF
-        if k == ord("q"):
+        if k == ord("q"):            # 退出（等价于关窗口）
             break
-        elif k in (13, 10):          # Enter
+        elif k in (13, 10):          # Enter = 发送
             demo.fire()
-        elif k == 27:                # Esc
+        elif k == 27:                # Esc = 取消选中
             demo.sel = None
-        elif k == ord("r"):
-            demo.sel = None
-            demo.flash = ""
-        elif k == ord("n"):
+        elif k == ord("n"):          # 下一张
             demo.idx += 1
             demo.load()
-        elif k == ord("p"):
+        elif k == ord("p"):          # 上一张
             demo.idx -= 1
             demo.load()
-        elif k == ord("w"):
+        elif k == ord("v"):          # v = view，开关窗户框
+            # ★ 不要用 W：W/A/S/D 是文豪手动段的前后左右，演示中途按错就撞了
             demo.show_win = not demo.show_win
     cv2.destroyAllWindows()
     return 0
