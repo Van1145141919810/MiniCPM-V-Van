@@ -116,6 +116,10 @@ class Aimer:
         return d_body / np.linalg.norm(d_body)
 
     @staticmethod
+    def range_from_width(width_px, real_m, f_px):
+        return Aimer.range_from_size(width_px, real_m, f_px)
+
+    @staticmethod
     def range_from_size(size_px: float, real_m: float, f_px: float) -> float:
         """已知实物尺寸，单目测距：Z = f·W / w"""
         if size_px <= 0:

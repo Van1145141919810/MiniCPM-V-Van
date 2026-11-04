@@ -70,6 +70,7 @@ class Demo:
         self.win_boxes = []
         self.dot_boxes = []
         self.sel = None        # {"kind","rect","point","cmd","armed"}
+        self.cache = {}        # 文件名 -> (win_boxes, dot_cands)，避免来回切图重复算
         self.flash = ""
 
     # ---------- 载入 ----------
@@ -79,20 +80,37 @@ class Demo:
         h, w = self.img.shape[:2]
         self.s = fit(self.img)
         self.aim = Aimer.from_config(w, h)
+
+        key = p.name
+        if key in self.cache:                       # 缓存命中：不重算
+            self.win_boxes, self.dot_cands = self.cache[key]
+            self.dot_boxes = [self._tight(c) for c in self.dot_cands]
+            print(f"[{key}] 缓存命中：窗框 {len(self.win_boxes)}，"
+                  f"红点候选 {len(self.dot_cands)}")
+            self.sel = None
+            return
+
         t0 = cv2.getTickCount()
         k = min(1.0, 2000.0 / w)                 # 缩小再算，省时间
         small = cv2.resize(self.img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1.0 else self.img
         self.win_boxes = [(int(x / k), int(y / k), int(bw / k), int(bh / k))
                           for (x, y, bw, bh) in find_windows(small)]
         # 界面用"贴身的框"，不要用给 VLM 的那个大裁剪框（否则会吞掉窗框）
-        self.dot_boxes = []
-        for c in find_candidates(self.img)[:C.MAX_CANDIDATES]:
-            side = min(160, max(24, int(c.diameter_px * 1.6)))
-            self.dot_boxes.append((int(c.cx - side / 2), int(c.cy - side / 2), side, side))
+        # 展示 5 个（不是 3 个）：目标在不同距离下像素差很大，
+        # 3 个名额会把真目标挤掉（test3 的红点 110px、磁钉 24px，排名会互相挤）。
+        # 排序仍按 cdiff（不加人为惩罚，免得为演示好看而骗自己）。
+        self.dot_cands = find_candidates(self.img)[:C.DISPLAY_CANDIDATES]
+        self.dot_boxes = [self._tight(c) for c in self.dot_cands]
+        self.cache[key] = (self.win_boxes, self.dot_cands)   # 存缓存
         ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
         print(f"\n[{p.name}] {w}x{h}  窗框 {len(self.win_boxes)} 个，"
               f"红点候选 {len(self.dot_boxes)} 个（计算 {ms:.0f} ms）")
         self.sel = None
+
+    @staticmethod
+    def _tight(c):
+        side = min(160, max(24, int(c.diameter_px * 1.6)))
+        return (int(c.cx - side / 2), int(c.cy - side / 2), side, side)
 
     # ---------- 选点 ----------
     def select(self, sx, sy):
@@ -105,7 +123,23 @@ class Demo:
             cu, cvv = bx + bw / 2.0, by + bh / 2.0
         else:
             kind, cu, cvv = "point", u, v
-        cmd = self.aim.command(cu, cvv, step_m=C.CLICK_STEP_M)
+        rng = None
+        if hit:
+            if kind == 'dot':
+                for c in self.dot_cands:
+                    if abs(c.cx - cu) < 2 and abs(c.cy - cvv) < 2:
+                        if c.diameter_px > 3:
+                            rng = self.aim.range_from_size(
+                                c.diameter_px, C.MARKER_REAL_M, self.aim.fx)
+                        break
+            else:
+                bw = hit[1][2]
+                if bw > 8:
+                    rng = self.aim.range_from_width(bw, C.WINDOW_REAL_W_M, self.aim.fx)
+        if rng is not None and not (1.0 < rng < C.MAX_RANGE_M):
+            rng = None
+        cmd = self.aim.command(cu, cvv, step_m=C.CLICK_STEP_M,
+                               distance_m=rng, standoff_m=C.CLICK_STANDOFF_M)
         self.sel = {"kind": kind, "point": (cu, cvv), "cmd": cmd, "armed": False}
         print(f"  预选 {kind} @({cu:.0f},{cvv:.0f})  {cmd.describe()}")
 
@@ -160,9 +194,16 @@ class Demo:
                 cv2.rectangle(view, (int(x * s), int(y * s)),
                               (int((x + w) * s), int((y + h) * s)), (110, 190, 110), 1)
 
-        for (x0, y0, x1, y1) in self.dot_boxes:
-            cv2.rectangle(view, (int(x0 * s), int(y0 * s)),
-                          (int(x1 * s), int(y1 * s)), (0, 210, 255), 2)
+        # 注意：dot_boxes 存的是 (x, y, w, h)，不是 (x0,y0,x1,y1)
+        for k, (bx, by, bw, bh) in enumerate(self.dot_boxes):
+            th = 3 if k == 0 else 1
+            cv2.rectangle(view, (int(bx * s), int(by * s)),
+                          (int((bx + bw) * s), int((by + bh) * s)), (0, 210, 255), th)
+            if k < len(getattr(self, "dot_cands", [])):
+                c = self.dot_cands[k]
+                cv2.putText(view, f"R{k+1} cd{c.cdiff:+.2f} d{c.diameter_px:.0f}",
+                            (int(bx * s), max(12, int(by * s) - 5)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 210, 255), 1)
 
         if self.sel:
             cu, cvv = self.sel["point"]
@@ -185,8 +226,9 @@ class Demo:
                     (255, 255, 255), 2)
 
         foot = (f"[{self.files[self.idx % len(self.files)].name}] "
-                f"{self.idx + 1}/{len(self.files)}  单击=预选  双击=锁定  "
-                f"回车=发送  Esc=取消  n/p=切图  w=窗框  q=退出")
+                f"{self.idx + 1}/{len(self.files)}   "
+                f"绿框=窗户({len(self.win_boxes)})  黄框=红点候选({len(self.dot_cands)})   "
+                f"单击=预选 双击=锁定 回车=发送 Esc=取消 n/p=切图 w=窗框 q=退出")
         cv2.putText(view, foot, (10, view.shape[0] - 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
         if self.flash:

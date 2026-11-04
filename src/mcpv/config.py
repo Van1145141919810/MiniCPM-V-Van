@@ -48,6 +48,9 @@ RING_OUTER = 2.6           # 环带外径 = 2.6 × 半径
 RING_SCORE_MIN = 100.0     # 判为"浅色底"的经验阈值（仅打标，用于上报）
 RING_V_MIN = 150.0         # 环带亮度下限（仅打标，不影响筛除）
 
+# ---------- 性能 ----------# 环形带统计只对圆度最高的前 N 个候选做（否则大图会算几十秒）
+MAX_STATS = 80
+
 # ---------- 裁剪 ----------
 CROP_SCALE = 2.2           # 裁剪半宽 = 2.2 × 等效直径
 CROP_MIN_HALF = 48         # 最小半宽（像素）
@@ -68,8 +71,12 @@ CAM_YAW_DEG = -0.73
 # ---------- 点击 → 飞行 ----------
 CLICK_STEP_M = 3.0         # 一次点击默认前进多少米
 CLICK_STANDOFF_M = 1.0     # 留出的安全距离（别冲到墙上）
-WINDOW_REAL_W_M = 2.0      # 用来估距的窗户宽度（实测一次后改）
+WINDOW_REAL_W_M = 2.0
+MARKER_REAL_M = 0.20
+MIN_STEP_M = 0.4
+MAX_RANGE_M = 80.0      # 用来估距的窗户宽度（实测一次后改）
 
 # ---------- 输出 ----------
-MAX_CANDIDATES = 3         # 最多送 3 个候选给 VLM
+MAX_CANDIDATES = 3         # JSON 里最多保留几个
+DISPLAY_CANDIDATES = 5     # 界面上最多画几个红点候选         # 最多送 3 个候选给 VLM
 VLM_MAX_CHECK = 2          # 最多实际调用 2 次（省时间）

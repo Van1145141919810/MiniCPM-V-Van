@@ -58,14 +58,16 @@ def find_candidates(bgr: np.ndarray) -> List[Candidate]:
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
     n, lab, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
-    yy, xx = np.ogrid[:h, :w]
 
-    out: List[Candidate] = []
+    # ---- 第一遍：只算便宜的几何（面积/圆度），收集候选 ----
+    # 为什么分两遍：环形带要算"这块周围一圈"的均值，如果每个候选都在全图上
+    # 算距离网格，372 个候选 × 1200 万像素 = 28 秒（实测过）。
+    # 先按圆度粗排，只对前 MAX_STATS 个算环形带，成本就封顶了。
+    raw = []
     for i in range(1, n):
         x, y, ww, hh, area = stats[i]
         if area < C.AREA_MIN or area > C.AREA_MAX_RATIO * w * h:
             continue
-
         sub = (lab[y:y + hh, x:x + ww] == i).astype(np.uint8)
         contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         if not contours:
@@ -77,18 +79,34 @@ def find_candidates(bgr: np.ndarray) -> List[Candidate]:
         circ = 4 * np.pi * cv2.contourArea(cnt) / (perim * perim)
         if circ < C.CIRC_MIN:
             continue
+        raw.append((circ, i, x, y, ww, hh, area,
+                    int(centroids[i][0]), int(centroids[i][1])))
 
-        cx, cy = int(centroids[i][0]), int(centroids[i][1])
+    raw.sort(key=lambda t: -t[0])
+    raw = raw[:C.MAX_STATS]
+
+    # ---- 第二遍：只在前 MAX_STATS 个候选周围的小窗口里算环形带 ----
+    out: List[Candidate] = []
+    for circ, i, x, y, ww, hh, area, cx, cy in raw:
         d_eq = float(np.sqrt(4 * area / np.pi))
         rad = max(3.0, d_eq / 2)
-        d2 = (xx - cx) ** 2 + (yy - cy) ** 2
+        ro = int(rad * C.RING_OUTER) + 2
+        x0, x1 = max(0, cx - ro), min(w, cx + ro + 1)
+        y0, y1 = max(0, cy - ro), min(h, cy + ro + 1)
+
+        # 局部坐标网格（只覆盖候选周围，几十×几十像素）
+        sy, sx = np.ogrid[y0 - cy:y1 - cy, x0 - cx:x1 - cx]
+        d2 = sx.astype(np.int32) ** 2 + sy.astype(np.int32) ** 2
+        ch = chroma[y0:y1, x0:x1]
+        sa = sat[y0:y1, x0:x1]
+        va = val[y0:y1, x0:x1]
 
         inside = d2 <= (rad * 0.8) ** 2
         ring = (d2 >= (rad * C.RING_INNER) ** 2) & (d2 <= (rad * C.RING_OUTER) ** 2)
-        c_in = float(chroma[inside].mean()) if inside.any() else 0.0
-        c_rg = float(chroma[ring].mean()) if ring.any() else 0.0
-        ring_s = float(sat[ring].mean()) if ring.any() else 255.0
-        ring_v = float(val[ring].mean()) if ring.any() else 0.0
+        c_in = float(ch[inside].mean()) if inside.any() else 0.0
+        c_rg = float(ch[ring].mean()) if ring.any() else 0.0
+        ring_s = float(sa[ring].mean()) if ring.any() else 255.0
+        ring_v = float(va[ring].mean()) if ring.any() else 0.0
         score = ring_v - 1.5 * ring_s
 
         half = int(max(C.CROP_MIN_HALF, min(C.CROP_MAX_HALF, d_eq * C.CROP_SCALE)))
