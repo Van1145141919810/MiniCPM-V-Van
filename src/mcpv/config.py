@@ -72,6 +72,7 @@ CAM_YAW_DEG = -0.73
 CLICK_STEP_M = 3.0         # 一次点击默认前进多少米
 CLICK_STANDOFF_M = 1.0     # 留出的安全距离（别冲到墙上）
 WINDOW_REAL_W_M = 2.0
+REQUIRE_ON_WINDOW = False  # True=只认贴在窗户上的红圆（真机时打开）
 MARKER_REAL_M = 0.20
 MIN_STEP_M = 0.4
 MAX_RANGE_M = 80.0      # 用来估距的窗户宽度（实测一次后改）

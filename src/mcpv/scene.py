@@ -23,6 +23,10 @@ Q_KIND = "画面正中心主要是一扇窗户吗？只回答一个字母：A（
 Q_OPEN = "画面正中心那个窗户是开着的吗？只回答一个字母：A（开着）或 B（关着）。"
 Q_GLARE = "这块玻璃上有明显的反光（刺眼的白光）吗？只回答一个字母：C（有）或 D（没有）。"
 Q_NOTE = "用一句话（不超过20字）描述画面正中心的东西。"
+# 目标定义（用户 2026-11-04 明确）：红圆必须是【贴在窗户上的】，贴在墙/地/招牌上都算错。
+# 但当前测试集是贴在白纸上的，所以用 config.REQUIRE_ON_WINDOW 控制是否强制这一条。
+Q_ON_WINDOW = ("画面正中心的红色物体，是不是贴在【窗户玻璃】或【贴在窗上的纸】上？"
+               "只回答一个字母：A（是，在窗户上）或 B（不是，在墙/砖/地面/招牌/设备上）。")
 
 
 def _letter(text: str, allowed: str):
@@ -73,8 +77,18 @@ def describe_marker(crop_bgr: np.ndarray) -> dict:
     from .vlm import parse_verdict
 
     ans, dt = ask_crop(crop_bgr, C.VLM_PROMPT)
+    marker = parse_verdict(ans)
+
+    # 只有"确定是标记"才追问贴在哪；否则这个问题没有主语，模型会瞎答
+    # （实测：对着一扇"没有红点"的窗玻璃问，它答"不在窗户上"）
+    on_win, dt2, a2 = "unknown", 0.0, ""
+    if marker == "A":
+        a2, dt2 = ask_crop(crop_bgr, Q_ON_WINDOW)
+        on_win = {"A": "是", "B": "否"}.get(_letter(a2, "AB"), "unknown")
+
     return {
-        "marker": parse_verdict(ans),      # A=标记 / B=其他 / ?=没看懂
-        "raw": ans[:60],
-        "elapsed_s": round(dt, 1),
+        "marker": marker,                  # A=像标记 / B=其他红东西 / ?=没看懂
+        "on_window": on_win,               # 是否贴在窗户上（仅 marker=A 时才有值）
+        "raw": f"{ans[:40]}" + (f" / 贴窗={a2[:8]}" if a2 else ""),
+        "elapsed_s": round(dt + dt2, 1),
     }

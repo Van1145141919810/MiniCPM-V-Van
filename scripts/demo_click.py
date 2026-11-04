@@ -178,7 +178,8 @@ class Demo:
             cu, cvv = self.sel["point"]
             cand = min(self.dot_cands,
                        key=lambda c: (c.cx - cu) ** 2 + (c.cy - cvv) ** 2)
-            if v.get("marker") == "A" and cand.diameter_px > 3:
+            on_win_ok = (v.get("on_window") == "是") or (not C.REQUIRE_ON_WINDOW)
+            if v.get("marker") == "A" and on_win_ok and cand.diameter_px > 3:
                 rng = self.aim.range_from_size(
                     cand.diameter_px, C.MARKER_REAL_M, self.aim.fx)
                 if 0.8 < rng < C.MAX_RANGE_M:
@@ -186,12 +187,14 @@ class Demo:
                         self.sel["point"][0], self.sel["point"][1],
                         step_m=C.CLICK_STEP_M, distance_m=rng,
                         standoff_m=C.CLICK_STANDOFF_M)
-                    self.flash = (f"已锁定·确认是标记  距离约 {rng:.1f} m，"
+                    tag = "贴窗" if v.get("on_window") == "是" else "贴纸/非窗"
+                    self.flash = (f"已锁定·确认是标记（{tag}）  距离约 {rng:.1f} m，"
                                   f"按 [回车] 发送")
                 else:
                     self.flash = f"标记已确认但估距异常({rng:.1f}m)，用保守步长"
             else:
-                self.flash = "⚠ 这不像标记（VLM 判 B），用保守大步长；可用 Esc 取消"
+                self.flash = ("⚠ 不像目标（标记=B 或 未贴窗），用保守大步长；"
+                              "可用 Esc 取消")
             print(f"  ★ 锁定 dot  VLM={v.get('marker')}  → {self.sel['cmd'].describe()}")
             return
 
