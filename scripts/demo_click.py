@@ -113,14 +113,16 @@ class Demo:
         self.cache[key] = (self.win_boxes, self.dot_cands)   # 存缓存
         self.win_range, n_used, spread = estimate_range(
             self.win_boxes, self.aim.fx, w, C.WINDOW_REAL_W_M)
+
+        # 先打文件名，再打细节——否则日志里"估距"那行会跑到上一张图下面
+        ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
+        print(f"\n[{p.name}] {w}x{h}  窗框 {len(self.win_boxes)} 个，"
+              f"红点候选 {len(self.dot_boxes)} 个（计算 {ms:.0f} ms）")
         if self.win_range:
             print(f"      整帧估距 {self.win_range:.1f} m"
                   f"（用了 {n_used} 个框，离散度 {spread:.2f}）")
         else:
             print(f"      整帧估距不可信（{n_used} 个合格框），只用固定步长")
-        ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
-        print(f"\n[{p.name}] {w}x{h}  窗框 {len(self.win_boxes)} 个，"
-              f"红点候选 {len(self.dot_boxes)} 个（计算 {ms:.0f} ms）")
         self.sel = None
 
     @staticmethod
