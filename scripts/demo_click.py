@@ -78,6 +78,10 @@ class Demo:
         self.sel = None        # {"kind","rect","point","cmd","armed"}
         self.cache = {}        # 文件名 -> (win_boxes, dot_cands)，避免来回切图重复算
         self.dirty = True      # True 才重绘：每帧都 resize 会挤掉鼠标事件
+        self.zoom = 1.0        # 1.0 = 整图铺满；滚轮放大看小框
+        self.center = None     # 视口中心（原图坐标）
+        self.view_size = None  # 视口像素尺寸
+        self.pan_anchor = None # 右键拖动时的起点（视口坐标）
         self.last_click = None # 屏幕上显示最后一次点击，便于确认事件有没有到
         self.flash = ""
 
@@ -88,6 +92,9 @@ class Demo:
         self.img = imread_unicode(p)
         h, w = self.img.shape[:2]
         self.s = fit(self.img)
+        self.view_size = (int(w * self.s), int(h * self.s))
+        self.zoom = 1.0                 # 换图复位，免得在上一张的放大位置迷路
+        self.center = (w / 2.0, h / 2.0)
         self.aim = Aimer.from_config(w, h)
 
         key = p.name
@@ -136,9 +143,9 @@ class Demo:
     # ---------- 选点 ----------
     def select(self, sx, sy):
         """sx,sy 是显示坐标。"""
-        s = self.s
-        u, v = sx / s, sy / s          # 显示坐标 → 原图坐标
-        hit = hit_test(u, v, self.dot_boxes, self.win_boxes, pad=HIT_PAD / max(s, 1e-6))
+        u, v = self.view_to_image(sx, sy)   # 显示坐标 → 原图坐标（含缩放/平移）
+        _, _, kx, _, _, _ = self._tf()
+        hit = hit_test(u, v, self.dot_boxes, self.win_boxes, pad=HIT_PAD / max(kx, 1e-6))
         if hit:
             kind, (bx, by, bw, bh) = hit
             cu, cvv = bx + bw / 2.0, by + bh / 2.0
@@ -156,6 +163,10 @@ class Demo:
             else:
                 # 窗户：不听单个框的，用整帧所有窗框的中位数（抗"窗+墙连成一块"）
                 rng = getattr(self, "win_range", None)
+        else:
+            # 点空白（没有框）：一样适用整帧估距。
+            # 你点的那面墙离你多远，和你点的是不是框没关系。
+            rng = getattr(self, "win_range", None)
         if rng is not None and not (1.0 < rng < C.MAX_RANGE_M):
             rng = None
         cmd = self.aim.command(cu, cvv, step_m=C.CLICK_STEP_M,
@@ -257,6 +268,41 @@ class Demo:
         print(f"  ▶ 语义: {scene}")
         print(f"  ▶ 已存: {path}")
 
+    # ---------- 视口变换（缩放 / 平移）----------
+    def _tf(self):
+        """返回 (x0, y0, kx, ky, cw, ch)：把原图的一块矩形映射到视口。
+
+        为什么需要这层：滚轮放大后画面只显示原图的一小块，
+        画框和点击坐标必须走同一个变换，否则框和鼠标对不上。
+        """
+        H, W = self.img.shape[:2]
+        vw, vh = self.view_size
+        k = self.s * self.zoom
+        cw = min(float(W), vw / k)
+        ch = min(float(H), vh / k)
+        k = min(vw / cw, vh / ch)          # 横竖都塞满，保持比例
+        cw, ch = vw / k, vh / k
+        cx, cy = self.center
+        x0 = min(max(0.0, cx - cw / 2), W - cw)
+        y0 = min(max(0.0, cy - ch / 2), H - ch)
+        return x0, y0, k, k, cw, ch
+
+    def view_to_image(self, vx, vy):
+        """视口坐标 → 原图坐标（点击/缩放都要用）。"""
+        x0, y0, kx, ky, _, _ = self._tf()
+        return x0 + vx / kx, y0 + vy / ky
+
+    def zoom_at(self, factor, vx, vy):
+        """以视口里的 (vx, vy) 为中心缩放：光标下的那个点保持不动。"""
+        old = self.zoom
+        self.zoom = max(1.0, min(8.0, self.zoom * factor))
+        if abs(self.zoom - old) < 1e-6:
+            return
+        u, v = self.view_to_image(vx, vy)
+        vw, vh = self.view_size
+        k = self.s * self.zoom
+        self.center = (u + (vw / 2 - vx) / k, v + (vh / 2 - vy) / k)
+
     # ---------- 绘制 ----------
     def render(self):
         """把当前状态画成一张图：绿框=窗户、黄框=红点候选、十字=选中。
@@ -264,32 +310,39 @@ class Demo:
         注意 dot_boxes 存的是 (x, y, w, h)，不是 (x0,y0,x1,y1)——
         早先按后者解包，框会从候选点一路拉到 (宽,高)，变成横跨半屏的巨框。
         """
-        s = self.s
-        view = cv2.resize(self.img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        x0, y0, kx, ky, cw, ch = self._tf()
+        vw, vh = self.view_size
+
+        crop = self.img[int(y0):int(y0 + ch), int(x0):int(x0 + cw)]
+        interp = cv2.INTER_AREA if kx < 1 else cv2.INTER_LANCZOS4
+        view = cv2.resize(crop, (vw, vh), interpolation=interp)
+
+        def PX(ix):
+            return int((ix - x0) * kx)
+
+        def PY(iy):
+            return int((iy - y0) * ky)
 
         if self.show_win:
             for (x, y, w, h) in self.win_boxes:
-                cv2.rectangle(view, (int(x * s), int(y * s)),
-                              (int((x + w) * s), int((y + h) * s)), (110, 190, 110), 1)
+                cv2.rectangle(view, (PX(x), PY(y)), (PX(x + w), PY(y + h)),
+                              (110, 190, 110), 1)
 
-        # 注意：dot_boxes 存的是 (x, y, w, h)，不是 (x0,y0,x1,y1)
         for k, (bx, by, bw, bh) in enumerate(self.dot_boxes):
             th = 3 if k == 0 else 1
-            cv2.rectangle(view, (int(bx * s), int(by * s)),
-                          (int((bx + bw) * s), int((by + bh) * s)), (0, 210, 255), th)
+            cv2.rectangle(view, (PX(bx), PY(by)), (PX(bx + bw), PY(by + bh)),
+                          (0, 210, 255), th)
             if k < len(getattr(self, "dot_cands", [])):
                 c = self.dot_cands[k]
                 cv2.putText(view, f"R{k+1} cd{c.cdiff:+.2f} d{c.diameter_px:.0f}",
-                            (int(bx * s), max(12, int(by * s) - 5)),
+                            (PX(bx), max(12, PY(by) - 5)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 210, 255), 1)
 
         if self.sel:
             cu, cvv = self.sel["point"]
-            px, py = int(cu * s), int(cvv * s)
+            px, py = PX(cu), PY(cvv)
             armed = self.sel["armed"]
             color = (0, 0, 255) if armed else (0, 255, 255)
-            if self.sel["kind"] != "point" and self.sel.get("rect"):
-                pass
             cv2.drawMarker(view, (px, py), color,
                            cv2.MARKER_CROSS if not armed else cv2.MARKER_TILTED_CROSS,
                            34 if armed else 24, 3 if armed else 2)
@@ -299,6 +352,8 @@ class Demo:
         top = f"{self.sel['cmd'].describe() if self.sel else '点击选定目标（双击锁定）'}"
         if self.sel and self.sel["armed"]:
             top = "★ " + top
+        if self.zoom > 1.01:
+            top += f"   [放大 {self.zoom:.1f}x]"
         cv2.rectangle(view, (0, 0), (view.shape[1], 36), (28, 28, 28), -1)
         cv2.putText(view, top, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.68,
                     (255, 255, 255), 2)
@@ -306,9 +361,10 @@ class Demo:
         foot = (f"[{self.files[self.idx % len(self.files)].name}] "
                 f"{self.idx + 1}/{len(self.files)}   "
                 f"绿框=窗户({len(self.win_boxes)})  黄框=红点候选({len(self.dot_cands)})   "
-                f"单击=预选 双击=锁定 回车=发送 Esc=取消 n/p=切图 v=窗框")
+                f"单击=预选 双击=锁定 回车=发送 Esc=取消 n/p=切图 v=窗框 "
+                f"滚轮=缩放 右键拖=平移")
         cv2.putText(view, foot, (10, view.shape[0] - 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 230, 230), 1)
         if self.flash:
             cv2.putText(view, self.flash, (10, view.shape[0] - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.58, (60, 220, 255), 2)
@@ -338,6 +394,28 @@ def main():
                 print(f"[mouse] 双击 ({x},{y})")
                 demo.arm()
                 demo.dirty = True
+
+            elif event == cv2.EVENT_MOUSEWHEEL:
+                # 滚轮缩放（以光标为中心）：小框点不准时用这个放大
+                d = cv2.getMouseWheelDelta(flags)
+                if d:
+                    demo.zoom_at(1.25 if d > 0 else 0.8, x, y)
+                    print(f"[mouse] 滚轮 {d:+d} → 放大 {demo.zoom:.2f}x")
+
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                demo.pan_anchor = (x, y)          # 开始右键拖拽
+
+            elif event == cv2.EVENT_MOUSEMOVE and demo.pan_anchor is not None:
+                ax, ay = demo.pan_anchor
+                _, _, kx, ky, _, _ = demo._tf()
+                # 画面跟着手走：往右拖 = 看更左边的内容
+                demo.center = (demo.center[0] - (x - ax) / kx,
+                               demo.center[1] - (y - ay) / ky)
+                demo.pan_anchor = (x, y)
+                demo.dirty = True
+
+            elif event == cv2.EVENT_RBUTTONUP:
+                demo.pan_anchor = None
         except Exception:
             import traceback
             print("[mouse] ★ 回调里出错（就是它让点击看起来没反应）：")
