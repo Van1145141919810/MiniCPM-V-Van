@@ -58,6 +58,9 @@ def describe_target(crop_bgr: np.ndarray, want_note: bool = False) -> dict:
         note = note.strip().splitlines()[0][:40] if note else ""
 
     return {
+        # 作用域：这一栏只描述"你选的那一小块"，不是整张图。
+        # 不写清楚，Jev 会以为"整张立面所有窗都关着"。
+        "scope": "selected_region",
         "is_window": is_win,
         "window_state": state,
         "glare": glare,
