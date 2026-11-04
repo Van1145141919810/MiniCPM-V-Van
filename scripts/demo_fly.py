@@ -1,32 +1,40 @@
 # -*- coding: utf-8 -*-
-"""demo_fly.py —— 远距点击飞行（真飞 / dryrun）
+"""demo_fly.py —— 远距点击飞行（真飞 / dryrun），控制走 UDP。
 
-流程（和之前演示一致，多了"发指令给飞机"这一步）：
-    1. 启动问：1 = 真飞，2 = dryrun
-    2. 自动从飞机拉一帧（scp /tmp/cpmv_frame.jpg）
-    3. 你双击框 → 回车 → 算位移 → **发给飞机** → 存 JSON
-    4. 飞完自动拉新帧，重复 3
-    5. 不满意：WASD/RF/QE 手动微调（发速度指令）
-    6. 按 Q 退出：发 exit，飞机停发设定点 → 1 秒后 PX4 自己悬停
+═══════════════════════════════════════════════════════════════════
+和旧版的区别（为什么重写）
+───────────────────────────────────────────────────────────────────
+旧版每条指令都 scp 一个文件，单程 0.3~2 秒。手动 WASD 时这是**危险**的：
+你按了它不动 → 多按几次 → 突然连着动一下。
+现在控制走 UDP（局域网 <5 ms），飞机侧还有 300 ms 看门狗兜底。
 
-复用了 demo_click.py 的检测与界面（那套已经验证过），
-只是把"按回车存 JSON"扩展成"存 JSON + 发指令"。
+═══════════════════════════════════════════════════════════════════
+按键
+───────────────────────────────────────────────────────────────────
+  鼠标单击 / 双击     选中 / 锁定（红点会跑 VLM 判标记）
+  回车                发送这一步位移（机体系 dx/dy/dz，单位米）
+  W A S D             前后左右（按住持续，松手 0.35 秒内自动停）
+  R F                 升 / 降
+  Q E                 左转 / 右转
+  空格                立刻停
+  L                   ★ 原地降落（AUTO.LAND）—— 现在真飞靠它收尾
+  X                   退出程序，飞机保持悬停（留给以后交接文豪）
+  N                   重拍一帧（不飞）
+  V                   开关窗户框
+  Esc                 取消选中
 
-按键：
-    单击/双击/回车  —— 选中 / 锁定 / 发送
-    n               —— 立刻拉一帧新的（不飞）
-    v               —— 开关窗框
-    W/S/A/D         —— 前后左右微调（每次 ~0.15 m）
-    R/F             —— 升/降
-    Q/E             —— 左转/右转
-    空格            —— 停（速度归零）
-    Esc             —— 取消选中
-    x               —— 退出（发 exit，飞机悬停）
+═══════════════════════════════════════════════════════════════════
+帧延迟怎么来的
+───────────────────────────────────────────────────────────────────
+画面上「帧延迟 x.x s」是**飞机那侧**算的（抓图时刻到现在），
+不受两台机器时钟不一致影响。正常 0.5~2.0 s（抓图 1.5 s 一帧）。
 """
 import argparse
 import json
+import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,66 +44,94 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from demo_click import Demo                                    # noqa: E402
-from mcpv import config as C                                   # noqa: E402
+from demo_click import Demo, wheel_delta                      # noqa: E402
 
 DRONE = "visbot@192.168.2.20"
+DRONE_IP = "192.168.2.20"
+PORT = 8850
 KEY = str(Path.home() / ".ssh" / "dsh_drone")
 FRAME_LOCAL = Path.home() / "AppData/Local/Temp/cpmv_frame.jpg"
-CMD_LOCAL = Path.home() / "AppData/Local/Temp/cpmv_cmd.json"
-SEQ = [0]      # 用时间戳当 seq：两边重启都不会撞号（见 send()）
+
+SEQ = [0]
 
 
+# ═══════════════════ 通信 ═══════════════════
 def _ssh(args, timeout=25):
-    cmd = ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no",
-           "-o", "ConnectTimeout=8", DRONE] + args
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no",
+                           "-o", "ConnectTimeout=8", DRONE] + args,
+                          capture_output=True, text=True, timeout=timeout)
 
 
-def _scp_to_drone(local, remote, timeout=25):
-    cmd = ["scp", "-i", KEY, "-o", "StrictHostKeyChecking=no",
-           str(local), f"{DRONE}:{remote}"]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _scp_from(remote, local, timeout=25):
+    return subprocess.run(["scp", "-i", KEY, "-o", "StrictHostKeyChecking=no",
+                           f"{DRONE}:{remote}", str(local)],
+                          capture_output=True, text=True, timeout=timeout)
 
 
-def _scp_from_drone(remote, local, timeout=25):
-    cmd = ["scp", "-i", KEY, "-o", "StrictHostKeyChecking=no",
-           f"{DRONE}:{remote}", str(local)]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+class Link:
+    """UDP 发送端：所有控制指令走这里，延迟 <5 ms。"""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def send(self, **kw):
+        # seq 用毫秒时间戳：两边重启都不会撞号（踩过：自增计数器会在机端重启后失效）
+        SEQ[0] = max(SEQ[0] + 1, int(time.time() * 1000))
+        kw["seq"] = SEQ[0]
+        try:
+            self.sock.sendto(json.dumps(kw).encode(), (DRONE_IP, PORT))
+            return True
+        except Exception as e:
+            print(f"  ✗ UDP 发送失败 {e}")
+            return False
 
 
 def pull_frame():
-    """从飞机拉最新一帧到本地临时文件。返回是否成功。"""
-    r = _scp_from_drone("/tmp/cpmv_frame.jpg", FRAME_LOCAL)
+    """拉一帧，并取回"从抓图到现在"的延迟（在飞机上算，避开时钟不同步）。"""
+    t0 = time.time()
+    r = _scp_from("/tmp/cpmv_frame.jpg", FRAME_LOCAL)
     if r.returncode != 0 or not FRAME_LOCAL.exists():
-        print(f"  ✗ 拉帧失败: {r.stderr.strip()[:120]}")
-        return False
-    return True
+        print(f"  ✗ 拉帧失败: {r.stderr.strip()[:100]}")
+        return None
+    age = None
+    try:
+        out = _ssh(["date +%s.%N; cat /tmp/cpmv_frame.jpg.stamp 2>/dev/null"]).stdout.split()
+        if len(out) >= 2:
+            age = float(out[0]) - float(out[1])
+    except Exception:
+        age = None
+    return {"transfer_s": time.time() - t0, "age_s": age}
 
 
-def send(cmd: dict, quiet=False):
-    """把指令写成本地 json，scp 到飞机。seq 递增，飞机只认更新的。"""
-    # ★ seq 用毫秒时间戳而不是自增计数器：
-    #   飞机端重启后 last_seq 归零，若这边还从 1 开始就会"新指令被当旧指令丢掉"。
-    SEQ[0] = int(time.time() * 1000)
-    cmd = dict(cmd, seq=SEQ[0])
-    CMD_LOCAL.write_text(json.dumps(cmd), encoding="utf-8")
-    r = _scp_to_drone(CMD_LOCAL, "cpmvbyhuang/cmd.json")
-    ok = r.returncode == 0
-    if not quiet:
-        print(f"  → 发送 #{cmd['seq']} {cmd.get('type')} {'OK' if ok else '✗ ' + r.stderr[:80]}")
-    return ok
-
-
+# ═══════════════════ 界面 ═══════════════════
 class FlyDemo(Demo):
-    def __init__(self, live):
+    def __init__(self, live, link):
         super().__init__([FRAME_LOCAL])
         self.live = live
+        self.link = link
+        self.frame_info = None
+        self.manual = (0.0, 0.0, 0.0, 0.0)
+        self.manual_until = 0.0
+        self._stop = False
+        threading.Thread(target=self._manual_loop, daemon=True).start()
+
+    def _manual_loop(self):
+        """20 Hz 持续发速度；松手 0.35 s 后自动归零（机端还有 300 ms 看门狗）。"""
+        while not self._stop:
+            if time.time() < self.manual_until:
+                vbx, vby, vz, yr = self.manual
+                self.link.send(type="vel", vbx=vbx, vby=vby, vz=vz, yr=yr)
+            time.sleep(0.05)
+
+    def nudge(self, vbx, vby, vz, yr):
+        self.manual = (vbx, vby, vz, yr)
+        self.manual_until = time.time() + 0.35
 
     def refresh(self):
-        """拉一帧新的并重新检测。"""
-        if not pull_frame():
+        info = pull_frame()
+        if not info:
             return False
+        self.frame_info = info
         self.files = [FRAME_LOCAL]
         self.idx = 0
         self.load()
@@ -103,33 +139,42 @@ class FlyDemo(Demo):
         return True
 
     def fire(self):
-        """回车：存 JSON（原有逻辑）+ 把位移发给飞机。"""
         if not self.sel:
             return
-        super().fire()                      # 存 record_*.json
+        super().fire()                       # 存 record_*.json（给 Jev 用）
         c = self.sel["cmd"]
         if c.arrived:
             print("  ⏸ 已到位，不发送")
             return
-        send({"type": "step",
-              "dx": round(c.forward, 3),
-              "dy": round(c.left, 3),
-              "dz": round(c.up, 3)})
-        # 真实飞行后等飞机稳定再重拍
+        self.link.send(type="step",
+                       dx=round(c.forward, 3),
+                       dy=round(c.left, 3),
+                       dz=round(c.up, 3))
+        print(f"  → UDP step 前{c.forward:+.2f} 左{c.left:+.2f} 上{c.up:+.2f}")
         if self.live:
-            time.sleep(2.2)
+            time.sleep(2.2)                  # 等飞机稳定再重拍
             self.refresh()
+
+    def render(self):
+        view = super().render()
+        if self.frame_info:
+            age = self.frame_info.get("age_s")
+            txt = f"帧延迟 {age:.1f}s" if age is not None else "帧延迟 ?"
+            color = (0, 255, 0) if (age is not None and age < 3) else (0, 0, 255)
+            cv2.putText(view, txt, (view.shape[1] - 190, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+        return view
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--live", action="store_true", help="真飞")
-    ap.add_argument("--dry", action="store_true", help="dryrun")
+    ap.add_argument("--live", action="store_true")
+    ap.add_argument("--dry", action="store_true")
     args = ap.parse_args()
 
     print("=" * 62)
-    print("  远距点击飞行  ——  你是谁？")
-    print("    1 = 真飞（真的会动，螺旋桨必须装好、场地清空）")
+    print("  远距点击飞行  ——  模式？")
+    print("    1 = 真飞（螺旋桨已装、场地清空、你自己盯得住）")
     print("    2 = dryrun（只算指令、只存 JSON，飞机不动）")
     print("=" * 62)
     if args.live:
@@ -137,40 +182,33 @@ def main():
     elif args.dry:
         live = False
     else:
-        ch = input("选 1 或 2: ").strip()
-        live = (ch == "1")
-    print(f"\n模式: {'★ 真飞' if live else 'dryrun（不发设定点）'}")
-    print(f"Python: {sys.executable}")
+        live = input("选 1 或 2: ").strip() == "1"
+    print(f"\n模式: {'★ 真飞' if live else 'dryrun'}    Python: {sys.executable}")
 
-    # 连通性检查
-    r = _ssh(["echo OK"])
-    if "OK" not in r.stdout:
-        print("✗ 连不上飞机，先检查网线/开机")
+    if "OK" not in _ssh(["echo OK"]).stdout:
+        print("✗ 连不上飞机")
         return 1
 
-    # 确认抓图进程在跑
-    r = _ssh(["pgrep -f grabd.py | head -1"])
-    if not r.stdout.strip():
-        print("相机抓图进程没在跑，正在启动…")
+    if not _ssh(["pgrep -f grabd.py | head -1"]).stdout.strip():
+        print("抓图进程没跑，启动中…")
         _ssh(["bash ~/cpmvbyhuang/start_grabd.sh yuyv"])
         time.sleep(20)
 
-    demo = FlyDemo(live)
+    link = Link()
+    demo = FlyDemo(live, link)
     if not demo.refresh():
-        print("✗ 第一帧没拉到")
         return 1
 
-    # 真飞：先把起飞目标发给飞机（executor 需要以 --live 运行才会执行）
     if live:
-        print("\n⚠ 真飞模式：确认 螺旋桨已装、周围清空、电池 >15.5V")
+        print("\n⚠ 真飞：确认螺旋桨已装、周围清空、电池 >15V")
         if input("输入 YES 继续: ").strip() != "YES":
-            print("已取消")
             return 0
-        send({"type": "takeoff", "z": 1.5})
-        time.sleep(8)
+        link.send(type="takeoff", z=1.5)
+        print("  起飞已下发（机上：流2秒 → 切OFFBOARD → 解锁 → 爬升）")
+        time.sleep(10)
         demo.refresh()
 
-    print("\n操作：双击框 → 回车发送 | n=重拍 v=窗框 WASD/RF/QE=手动 Esc=取消 x=退出")
+    print("\n双击框→回车 | WASD/RF/QE 手动 | L 降落 | X 悬停退出 | N 重拍 | Esc 取消")
 
     def on_mouse(event, x, y, flags, param):
         try:
@@ -181,7 +219,6 @@ def main():
                 demo.arm()
                 demo.dirty = True
             elif event == cv2.EVENT_MOUSEWHEEL:
-                from demo_click import wheel_delta
                 d = wheel_delta(flags)
                 if d:
                     demo.zoom_at(1.25 if d > 0 else 0.8, x, y)
@@ -204,7 +241,6 @@ def main():
     cv2.namedWindow("cpmv-fly", cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback("cpmv-fly", on_mouse)
 
-    # 手动微调表：键 → (vbx 前, vby 左, vz 上, yr 左转rad/s)
     MANUAL = {
         ord("w"): (0.5, 0, 0, 0), ord("s"): (-0.5, 0, 0, 0),
         ord("a"): (0, 0.5, 0, 0), ord("d"): (0, -0.5, 0, 0),
@@ -212,37 +248,46 @@ def main():
         ord("q"): (0, 0, 0, 0.5), ord("e"): (0, 0, 0, -0.5),
     }
 
-    while True:
-        if demo.dirty:
-            cv2.imshow("cpmv-fly", demo.render())
-            demo.dirty = False
-        k = cv2.waitKey(20) & 0xFF
+    try:
+        while True:
+            if demo.dirty:
+                cv2.imshow("cpmv-fly", demo.render())
+                demo.dirty = False
+            k = cv2.waitKey(20) & 0xFF
 
-        if k == ord("x"):
-            print("\n★ 退出：发 exit，飞机停发设定点 → 1 秒后悬停")
-            send({"type": "exit"})
-            break
-        elif k in (13, 10):
-            demo.fire()
-            demo.dirty = True
-        elif k == 27:
-            demo.sel = None
-            demo.dirty = True
-        elif k == ord("n"):
-            print("  拉新帧…")
-            demo.refresh()
-        elif k == ord("v"):
-            demo.show_win = not demo.show_win
-            demo.dirty = True
-        elif k == 32:                      # 空格 = 停
-            send({"type": "vel", "vbx": 0, "vby": 0, "vz": 0, "yr": 0, "hold_s": 0.05})
-        elif k in MANUAL:
-            vbx, vby, vz, yr = MANUAL[k]
-            send({"type": "vel", "vbx": vbx, "vby": vby, "vz": vz,
-                  "yr": yr, "hold_s": 0.3}, quiet=True)
-            print(f"  手动 v=({vbx:+.1f},{vby:+.1f},{vz:+.1f},{yr:+.1f})")
-
-    cv2.destroyAllWindows()
+            if k == ord("x"):
+                print("\n★ X：停发设定点，飞机保持悬停（留给文豪）")
+                link.send(type="exit")
+                break
+            elif k == ord("l"):
+                print("\n★ L：原地降落")
+                if input("  确认降落？(yes): ").strip().lower() == "yes":
+                    link.send(type="land")
+                    print("  已下发 AUTO.LAND")
+                    break
+                print("  已取消")
+            elif k in (13, 10):
+                demo.fire()
+                demo.dirty = True
+            elif k == 27:
+                demo.sel = None
+                demo.dirty = True
+            elif k == ord("n"):
+                print("  拉新帧…")
+                demo.refresh()
+            elif k == ord("v"):
+                demo.show_win = not demo.show_win
+                demo.dirty = True
+            elif k == 32:
+                demo.manual_until = 0.0
+                link.send(type="vel", vbx=0, vby=0, vz=0, yr=0)
+                print("  ⏹ 停")
+            elif k in MANUAL:
+                demo.nudge(*MANUAL[k])
+                print(f"  手动 {MANUAL[k]}")
+    finally:
+        demo._stop = True
+        cv2.destroyAllWindows()
     return 0
 
 
