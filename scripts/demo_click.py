@@ -36,6 +36,8 @@ from mcpv import config as C                            # noqa: E402
 from mcpv.aim import Aimer                              # noqa: E402
 from mcpv.cv import find_candidates, imread_unicode     # noqa: E402
 from mcpv.windows import find_windows                   # noqa: E402
+from mcpv.scene import describe_target                  # noqa: E402
+from mcpv.report import make_record, save_record        # noqa: E402
 
 MAX_W, MAX_H = 1400, 900
 HIT_PAD = 8          # 命中容差（显示坐标，像素）
@@ -117,9 +119,29 @@ class Demo:
         if not self.sel or not self.sel["armed"]:
             self.flash = "先双击锁定，再按回车"
             return
-        d = self.sel["cmd"].to_dict()
-        self.flash = "已发送（演示模式，未接飞控）"
-        print(f"  ▶ 发送: {d}")
+        cu, cvv = self.sel["point"]
+        half = 200
+        x0, y0 = max(0, int(cu - half)), max(0, int(cvv - half))
+        x1 = min(self.img.shape[1], int(cu + half))
+        y1 = min(self.img.shape[0], int(cvv + half))
+        patch = self.img[y0:y1, x0:x1]
+        patch = cv2.resize(patch if patch.size else self.img, (384, 384),
+                           interpolation=cv2.INTER_LANCZOS4)
+        try:
+            scene = describe_target(patch)
+        except Exception as e:
+            scene = {"window_state": "unknown", "glare": "unknown",
+                     "error": f"{type(e).__name__}: {e}"}
+        sel = {k: v for k, v in self.sel.items() if k not in ("cmd", "armed")}
+        h, w = self.img.shape[:2]
+        rec = make_record(str(self.files[self.idx % len(self.files)]),
+                          (w, h), sel, self.sel["cmd"], scene)
+        path = save_record(rec)
+        self.flash = (f"已发送  窗={scene.get('window_state')} "
+                      f"反光={scene.get('glare')}  → {path.name}")
+        print(f"  ▶ 发送: {self.sel['cmd'].to_dict()}")
+        print(f"  ▶ 语义: {scene}")
+        print(f"  ▶ 已存: {path}")
 
     # ---------- 绘制 ----------
     def render(self):

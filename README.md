@@ -74,6 +74,56 @@ python scripts\demo_click.py data\samples\win06.jpg   # 指定一张
 
 ---
 
+## VLM 语义层 + JSON 交接单（这是给 Jev 的东西）
+
+```powershell
+$env:PYTHONPATH="src"
+python scripts\demo_scene.py                                  # 自动挑一扇窗
+python scripts\demo_scene.py data\samples\win06.jpg --click 2100,1400
+python scripts\demo_scene.py data\samples\test3.jpg --click 880,690 --note
+```
+
+跑完会打印并保存一份 JSON：
+
+```json
+{
+  "schema": "mcpv/record-v1",
+  "time_str": "2026-11-04 19:16:02",
+  "image": "data/samples/test3.jpg",
+  "selection": { "kind": "point", "point": [880.0, 690.0] },
+  "vlm": {
+    "is_window": false,
+    "window_state": "n/a",
+    "glare": "有",
+    "note": "",
+    "raw": "窗户=B / 开合=skip / 反光=C",
+    "elapsed_s": 1.5
+  },
+  "geometry": { "forward_m": 2.975, "left_m": -0.065, "up_m": -0.383 }
+}
+```
+
+**字段分工（重要）：**
+
+| 字段 | 谁产出 | 谁消费 | 说明 |
+|---|---|---|---|
+| `selection.bbox_px` / `point` | CV 或人 | 文豪（瞄准） | 几何 |
+| `geometry.*` | 公式 | 飞控 | 位移指令 |
+| `vlm.is_window` / `window_state` / `glare` | **MiniCPM-V** | **Jev** | **CV 给不出来** |
+| `vlm.raw` | MiniCPM-V 原话 | 人 | 证据 |
+
+**JSON 存在哪：**
+
+```
+data/results/record_<时间戳>.json    ← 每按一次"发送"/跑一次脚本，一个文件
+data/results/session.jsonl           ← 所有记录追加成一行一条，方便回放
+```
+
+点击演示里的"发送"也会走同一条路：**双击锁定 → 回车 → 自动跑语义层 → 存 JSON**，
+窗口底部会显示 `已发送 窗=开着 反光=有 → record_xxx.json`。
+
+---
+
 ## 目录结构
 
 ```
@@ -84,12 +134,15 @@ MiniCPM-V/
 │   ├── cv.py              色度分割 + 圆度 + 局部色度对比
 │   ├── vlm.py             Ollama 客户端（显式传 base64，不会丢图）
 │   ├── aim.py             像素 → 飞行方向（纯几何，不调模型）
+│   ├── scene.py           VLM 语义层（是不是窗户/开着吗/反光吗）
+│   ├── report.py          组装 JSON 交接单 + 落盘
 │   ├── windows.py         窗户提示框（只用于界面）
 │   ├── detect.py          主流程 + 画框
 │   └── cli.py             命令行入口
 ├── scripts/
 │   ├── demo.py            一键演示（跑全部样本）
-│   └── demo_click.py      点击 → 飞行 交互演示
+│   ├── demo_click.py      点击 → 飞行 交互演示
+│   └── demo_scene.py      单张图：选点 + 语义 + 位移 + 存 JSON
 ├── tests/               ← 单元测试（10 个，不需要模型）
 ├── experiments/         ← 前期实验脚本（问法对比、参数搜索等，留档）
 ├── data/samples/        ← 样本图片（test*/neg*/win*）
