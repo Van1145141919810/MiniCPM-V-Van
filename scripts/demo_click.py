@@ -78,7 +78,7 @@ class Demo:
         self.s = fit(self.img)
         self.aim = Aimer.from_config(w, h)
         t0 = cv2.getTickCount()
-        k = min(1.0, 1600.0 / w)                 # 缩小再算，省时间
+        k = min(1.0, 2000.0 / w)                 # 缩小再算，省时间
         small = cv2.resize(self.img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1.0 else self.img
         self.win_boxes = [(int(x / k), int(y / k), int(bw / k), int(bh / k))
                           for (x, y, bw, bh) in find_windows(small)]

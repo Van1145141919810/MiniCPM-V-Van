@@ -20,17 +20,18 @@ Box = Tuple[int, int, int, int]      # x, y, w, h
 
 
 def find_windows(bgr: np.ndarray,
-                 min_w: int = 48, min_h: int = 36,
-                 aspect=(0.45, 2.6), extent_min=0.50,
-                 max_boxes: int = 40) -> List[Box]:
+                 min_w: int = 48, min_h: int = 30,
+                 aspect=(0.45, 3.2), extent_min=0.45,
+                 merge_w: int = 21, max_boxes: int = 60) -> List[Box]:
     """返回窗户候选框（按面积从大到小）。"""
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     gray = cv2.createCLAHE(2.0, (8, 8)).apply(gray)
     edges = cv2.Canny(gray, 60, 160)
+    # 横向闭运算把同一扇窗的窗格连成一整块（merge_w 越大，合并越狠）
     closed = cv2.morphologyEx(
         edges, cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=2)
+        cv2.getStructuringElement(cv2.MORPH_RECT, (merge_w, 3)), iterations=2)
 
     cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     boxes: List[Box] = []
@@ -58,7 +59,7 @@ def find_windows(bgr: np.ndarray,
             x2, y2, w2, h2 = k
             ix = max(0, min(x + ww, x2 + w2) - max(x, x2))
             iy = max(0, min(y + hh, y2 + h2) - max(y, y2))
-            if ix * iy > 0.70 * (ww * hh):
+            if ix * iy > 0.75 * (ww * hh):
                 covered = True
                 break
         if not covered:
