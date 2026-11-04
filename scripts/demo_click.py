@@ -340,15 +340,24 @@ class Demo:
         return x0 + vx / kx, y0 + vy / ky
 
     def zoom_at(self, factor, vx, vy):
-        """以视口里的 (vx, vy) 为中心缩放：光标下的那个点保持不动。"""
+        """以视口里的 (vx, vy) 为中心缩放：光标下的那个点保持不动。
+
+        顺序很重要（踩过坑）：
+            ① 先用【当前】zoom 求出光标下对应的是原图哪个点
+            ② 再改 zoom
+            ③ 最后反解中心，让那个点仍然落在 (vx, vy)
+        如果先改 zoom 再求点，求出来的已经是"放大后该点跑到的位置"，
+        算出的新中心≈旧中心，表现为"朝图像正中心放大"。
+        """
+        vw, vh = self.view_size
+        u, v = self.view_to_image(vx, vy)          # ① 旧变换下取点
         old = self.zoom
         self.zoom = max(1.0, min(8.0, self.zoom * factor))
         if abs(self.zoom - old) < 1e-6:
             return
-        u, v = self.view_to_image(vx, vy)
-        vw, vh = self.view_size
-        k = self.s * self.zoom
-        self.center = (u + (vw / 2 - vx) / k, v + (vh / 2 - vy) / k)
+        k = self.s * self.zoom                      # ② 新缩放比
+        self.center = (u + (vw / 2 - vx) / k,       # ③ 反解中心
+                       v + (vh / 2 - vy) / k)
 
     # ---------- 绘制 ----------
     def render(self):
