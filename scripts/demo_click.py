@@ -1,26 +1,32 @@
 # -*- coding: utf-8 -*-
-"""点击 → 飞行 的交互演示（不需要飞机、不需要模型）。
+"""点击 → 飞行 的交互演示（只算指令，不连飞机）。
 
-三层状态，防误点：
+## 状态机（三层，防误点）
 
-    ① 单击     → 预选（黄色虚线十字 / 黄框），只显示"将要飞多少"，**不发任何东西**
-    ② 双击     → 锁定（变成红色实心 + 红框），进入待发状态
-    ③ 回车     → 执行（演示里只播放"已发送"，真机时才接飞控）
+    没选中  ──单击──►  预选(黄)  ──双击──►  锁定(红)  ──回车──►  已发送
+                         │                  │
+                         └──再单击别处──────┘（自动解锁，只保留一个目标）
+                        Esc / r 任何时候回"没选中"
 
-    任何时候按 Esc / r → 取消锁定或预选
+    · 单击：只算方向/步长，**不调模型、不发任何东西**（零后果）
+    · 双击：红点才会跑 VLM 判 A/B；判 A 才切"精确距离 + 小步长"
+    · 回车：写 record_<时间戳>.json + 追加 session.jsonl（演示模式，不接飞控）
 
-点哪里：
+## 数据流
 
-    · 点在**红点候选框**里   → 选中整个框（优先，因为那是真目标）
-    · 点在**窗户提示框**里   → 选中整个窗户框
-    · 点在空白处           → 就选那个像素（窗口框漏了也不影响）
+    图片(data/samples) ─► CV: 窗框 + 红点候选 ─► 你点 ─► aim 算位移
+                                                      │
+                                          VLM 语义(仅双击红点/发送时)
+                                                      ▼
+                                        data/results/record_*.json
 
-性能：窗框和红点候选**每张图只算一次**并缓存，不随鼠标重算，
-      否则一次性算 4096×3072 会把点击事件丢掉（之前就是这么翻车的）。
+## 每张图只算一次检测
+    窗框/红点候选按文件名缓存；来回切图命中缓存是 0.01s 级。
+    （早先每帧重算，4096×3072 的图要 1 秒，按 n/p 会假死。）
 
-用法：
-    python scripts/demo_click.py
-    python scripts/demo_click.py data/samples/win06.jpg
+## 性能常识
+    · 窗框在 2000px 宽的缩略图上算，再放大回原图坐标
+    · 红点候选的环形带统计只对圆度最高的前 MAX_STATS 个做
 """
 
 import sys
@@ -75,6 +81,7 @@ class Demo:
 
     # ---------- 载入 ----------
     def load(self):
+        """载入当前图：算窗框、红点候选、整帧估距；命中缓存则秒回。"""
         p = self.files[self.idx % len(self.files)]
         self.img = imread_unicode(p)
         h, w = self.img.shape[:2]
@@ -162,6 +169,10 @@ class Demo:
         return cv2.resize(p, (384, 384), interpolation=cv2.INTER_LANCZOS4)
 
     def arm(self):
+        """双击 = 锁定。红点会先问 VLM 是不是标记，判 A 才进精确模式。
+
+        为什么双击才调模型：单击只做预选（零后果），不该花 1~2 秒。
+        """
         if not self.sel:
             return
         self.sel["armed"] = True
@@ -202,6 +213,10 @@ class Demo:
         print(f"  ★ 锁定 {self.sel['kind']}  → {self.sel['cmd'].describe()}")
 
     def fire(self):
+        """回车 = 发送。写 record JSON 并追加 session.jsonl。
+
+        演示模式下**只存档、不发飞控**；接真机时这里是发 step_cmd 的地方。
+        """
         if not self.sel or not self.sel["armed"]:
             self.flash = "先双击锁定，再按回车"
             return
@@ -238,6 +253,11 @@ class Demo:
 
     # ---------- 绘制 ----------
     def render(self):
+        """把当前状态画成一张图：绿框=窗户、黄框=红点候选、十字=选中。
+
+        注意 dot_boxes 存的是 (x, y, w, h)，不是 (x0,y0,x1,y1)——
+        早先按后者解包，框会从候选点一路拉到 (宽,高)，变成横跨半屏的巨框。
+        """
         s = self.s
         view = cv2.resize(self.img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
 
