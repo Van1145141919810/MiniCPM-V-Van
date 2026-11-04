@@ -42,7 +42,7 @@ def main() -> int:
     except Exception:
         pass
 
-    files = sorted(f for f in C.SAMPLES_DIR.iterdir() if f.suffix.lower() in EXTS)
+    files = sorted(f for f in C.SAMPLES_DIR.iterdir() if f.suffix.lower() in EXTS and f.name in TRUTH)
     if not files:
         print(f"[x] {C.SAMPLES_DIR} 里没有图片")
         return 1
