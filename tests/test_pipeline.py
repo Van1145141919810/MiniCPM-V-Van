@@ -66,3 +66,39 @@ def test_schema_to_dict():
     assert d["has_target"] is True
     assert d["best"]["mode"] == "A"
     assert d["candidates"][0]["bbox_px"] == [0, 0, 20, 20]
+
+
+# ---------------- 点击 → 飞行（纯几何）----------------
+
+def test_aim_center_goes_forward():
+    """点画面正中 → 基本"往前飞"（带一点下，因为相机下俯 5.23°）。"""
+    from mcpv.aim import Aimer
+    a = Aimer.from_config(1920, 1080)
+    cmd = a.command(a.cx, a.cy, step_m=3.0)
+    assert cmd.forward > 2.8
+    assert abs(cmd.left) < 0.2
+    assert -0.6 < cmd.up < 0.0
+
+
+def test_aim_right_click_moves_right():
+    """点画面右侧 → left 为负（机体系 y 轴向左为正）。"""
+    from mcpv.aim import Aimer
+    a = Aimer.from_config(1920, 1080)
+    cmd = a.command(a.cx + 500, a.cy, step_m=3.0)
+    assert cmd.left < -0.5
+
+
+def test_aim_scales_with_resolution():
+    """半分辨率时焦距应正好是标定值的一半。"""
+    from mcpv.aim import Aimer
+    from mcpv import config as C
+    a = Aimer.from_config(960, 540)
+    assert abs(a.fx - C.FX / 2) < 1.0
+    assert abs(a.cx - C.CX / 2) < 1.0
+
+
+def test_range_from_size():
+    """f=1579、20 cm 标记占 40 px → 距离约 7.9 m。"""
+    from mcpv.aim import Aimer
+    z = Aimer.range_from_size(40, 0.20, 1579.0)
+    assert abs(z - 7.9) < 0.1

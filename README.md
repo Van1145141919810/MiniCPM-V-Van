@@ -42,21 +42,57 @@ python -m mcpv.cli data\samples\test2.jpg --no-vlm        # 只跑 CV（不调�
 
 ---
 
+## 点击 → 飞行（交互演示）
+
+```powershell
+$env:PYTHONPATH="src"
+python scripts\demo_click.py                         # 从 data/samples 里挑图
+python scripts\demo_click.py data\samples\win06.jpg   # 指定一张
+```
+
+窗口里：
+
+| 元素 | 含义 |
+|---|---|
+| 淡绿细框 | 窗户提示（**纯装饰**：漏了也能点，误报不点就行） |
+| 黄框 | 红点候选（CV 出的） |
+| **左键点任意位置** | 选中这个点，立刻算出"前/左/上 各飞多少米" |
+| 红色准星 | 点击位置；箭头是飞行方向 |
+| 顶部文字 | `前 2.86 m  右 0.90 m  下 0.05 m` |
+
+按键：`n`/`p` 切图，`w` 开关窗框，`r` 清除点击，`q` 退出。
+
+**这一段不调用任何模型、不连飞机**，纯几何：
+
+```
+像素 (u,v) → 相机内参反投影 → 机体系方向 → 乘 step_m
+若已知距离 Z，则自动收在 (Z − standoff) 以内，避免冲过头
+```
+
+想知道目标多远，用"已知实物尺寸"反算：`Z = f × 实物尺寸 ÷ 图上像素`。
+红点用 **0.20 m**、窗户用 **2.0 m**（都在 `config.py` 里改）。
+
+---
+
 ## 目录结构
 
 ```
 MiniCPM-V/
 ├── src/mcpv/            ← 源代码（真正的程序）
-│   ├── config.py          所有阈值/路径（改参数只改这里）
+│   ├── config.py          所有阈值/内参/路径（改参数只改这里）
 │   ├── schema.py          输出 JSON 的结构（对下游的契约）
-│   ├── cv.py              红度分割 + 圆度 + 白底环形带打分
+│   ├── cv.py              色度分割 + 圆度 + 局部色度对比
 │   ├── vlm.py             Ollama 客户端（显式传 base64，不会丢图）
+│   ├── aim.py             像素 → 飞行方向（纯几何，不调模型）
+│   ├── windows.py         窗户提示框（只用于界面）
 │   ├── detect.py          主流程 + 画框
 │   └── cli.py             命令行入口
-├── scripts/demo.py      ← 一键演示（跑全部样本）
-├── tests/               ← 单元测试
+├── scripts/
+│   ├── demo.py            一键演示（跑全部样本）
+│   └── demo_click.py      点击 → 飞行 交互演示
+├── tests/               ← 单元测试（10 个，不需要模型）
 ├── experiments/         ← 前期实验脚本（问法对比、参数搜索等，留档）
-├── data/samples/        ← 样本图片（正样本 test*、负样本 neg*）
+├── data/samples/        ← 样本图片（test*/neg*/win*）
 ├── data/results/        ← 输出（json / 标注图 / 实验 csv）
 ├── docs/                ← 方案与实测日志（00/01/02）
 ├── vendor/vb09/         ← 同学给的系统说明（只读，不在这里改）
