@@ -2,7 +2,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "▶ 一键演示（全部样本）",
+      "label": "▶ 一键演示（红点检测）",
       "type": "shell",
       "command": "python",
       "args": ["scripts/demo.py"],
@@ -15,6 +15,18 @@
       "problemMatcher": []
     },
     {
+      "label": "▶ 点击 → 飞行（交互）",
+      "type": "shell",
+      "command": "python",
+      "args": ["scripts/demo_click.py"],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": { "PYTHONPATH": "${workspaceFolder}/src" }
+      },
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
+    },
+    {
       "label": "检测当前打开的图片",
       "type": "shell",
       "command": "python",
@@ -23,6 +35,15 @@
         "cwd": "${workspaceFolder}",
         "env": { "PYTHONPATH": "${workspaceFolder}/src" }
       },
+      "presentation": { "reveal": "always", "panel": "dedicated" },
+      "problemMatcher": []
+    },
+    {
+      "label": "跑单元测试",
+      "type": "shell",
+      "command": "python",
+      "args": ["-c", "import sys;sys.path[:0]=['src','tests'];import test_pipeline as T;fs=[n for n in dir(T) if n.startswith('test_')];ok=0\nfor n in fs:\n    try: getattr(T,n)();ok+=1\n    except Exception as e: print('FAIL',n,e)\nprint(f'{ok}/{len(fs)} passed')"],
+      "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "dedicated" },
       "problemMatcher": []
     }
