@@ -13,6 +13,12 @@ EVAL = ROOT / "eval"
 RESULTS = EVAL / "results"
 
 
+def load_pick(stamp):
+    """按时间戳精确取某一批结果。"""
+    return (json.loads((RESULTS / (stamp + ".json")).read_text(encoding="utf-8")),
+            RESULTS / (stamp + ".csv"))
+
+
 def load_latest():
     # 只认评测汇总（文件名是纯时间戳），排除 pixels_*.json 这类专项结果
     js = sorted(f for f in RESULTS.glob("*.json") if not f.name.startswith("pixels_"))
@@ -111,7 +117,14 @@ def build_html(rows, out_html: Path):
 
 
 def main():
-    summary, csv_path = load_latest()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stamp", default="", help="指定某批结果的时间戳")
+    a = ap.parse_args()
+    if a.stamp:
+        summary, csv_path = load_pick(a.stamp)
+    else:
+        summary, csv_path = load_latest()
     rows = rows_of(csv_path)
     stamp = summary.get("stamp", "latest")
 

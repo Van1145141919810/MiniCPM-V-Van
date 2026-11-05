@@ -43,17 +43,18 @@ SIDE = 384
 CLS = {1: "facade", 2: "molding", 3: "cornice", 4: "pillar", 5: "window",
        6: "door", 7: "sills", 8: "blind", 9: "balcony", 10: "shop",
        11: "deco", 12: "stair", 13: "wall", 14: "car?"}
-WINDOW_IDS = {5}
-NONWIN_IDS = {1, 4, 13}        # 立面 / 柱子 / 墙
+WINDOW_IDS = {3}          # 见 label_names.txt：3 = window
+NONWIN_IDS = {1}          # 1=background（天空/街道）——立面类窗太密，做负例会混进窗
 
 
 def find_pairs():
     """返回 [(图片路径, 掩膜路径)]。掩膜一般是 *_mask.png。"""
     pairs = []
     for img in CMP.rglob("*.jpg"):
-        m = img.with_name(img.stem + "_mask.png")
+        # CMP base: 掩膜是同名的 .png（如 cmp_b0001.jpg ↔ cmp_b0001.png）
+        m = img.with_suffix(".png")
         if not m.exists():
-            cand = list(img.parent.glob(img.stem + "*mask*"))
+            cand = list(img.parent.glob(img.stem + "*.png"))
             m = cand[0] if cand else None
         if m and m.exists():
             pairs.append((img, m))
@@ -70,6 +71,17 @@ def largest_blob(mask_bool):
     i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
     area = st[i, cv2.CC_STAT_AREA]
     return int(cen[i][0]), int(cen[i][1]), area / m.size
+
+
+def center_ratio(mk, cx, cy, half, ids):
+    """以 (cx,cy) 为中心、边长 2*half 的方块里，属于 ids 类别的像素占比。"""
+    h, w = mk.shape[:2]
+    x0 = max(0, min(w - 2 * half, cx - half))
+    y0 = max(0, min(h - 2 * half, cy - half))
+    sub = mk[y0:y0 + 2 * half, x0:x0 + 2 * half]
+    if sub.size == 0:
+        return 0.0
+    return float(np.isin(sub, list(ids)).mean())
 
 
 def crop_at(img, cx, cy, half):
@@ -94,7 +106,8 @@ def main():
 
     # 先看一张掩膜的类别取值，确认假设
     _, m0 = pairs[0]
-    mk = cv2.imdecode(np.fromfile(str(m0), np.uint8), cv2.IMREAD_GRAYSCALE)
+    from PIL import Image
+    mk = np.array(Image.open(str(m0)))      # mode P → 直接拿到类别索引
     vals = sorted(set(np.unique(mk).tolist()))
     print(f"掩膜里出现的类别值：{vals[:20]}{' …' if len(vals) > 20 else ''}")
     print("  对照：" + ", ".join(f"{v}={CLS.get(v, '?')}" for v in vals[:14]))
@@ -104,8 +117,8 @@ def main():
 
     for img_p, mask_p in pairs:
         img = imread_unicode(img_p)
-        mk = cv2.imdecode(np.fromfile(str(mask_p), np.uint8),
-                          cv2.IMREAD_GRAYSCALE)
+        from PIL import Image
+        mk = np.array(Image.open(str(mask_p)))
         if img is None or mk is None:
             continue
         if mk.shape[:2] != img.shape[:2]:
@@ -117,7 +130,8 @@ def main():
         # 正例：最大窗户连通域
         if got[1] < args.per_class:
             b = largest_blob(np.isin(mk, list(WINDOW_IDS)))
-            if b and b[2] > 0.004:
+            if b and b[2] > 0.004 and \
+               center_ratio(mk, b[0], b[1], base_half, WINDOW_IDS) >= 0.35:
                 p = crop_at(img, b[0], b[1], base_half)
                 if p is not None:
                     name = f"cmp_{img_p.stem}_win.jpg"
@@ -134,7 +148,8 @@ def main():
         # 负例：立面/墙
         if got[0] < args.per_class:
             b = largest_blob(np.isin(mk, list(NONWIN_IDS)))
-            if b and b[2] > 0.10:
+            if b and b[2] > 0.10 and \
+               center_ratio(mk, b[0], b[1], base_half, WINDOW_IDS) < 0.05:
                 p = crop_at(img, b[0], b[1], base_half)
                 if p is not None:
                     name = f"cmp_{img_p.stem}_wall.jpg"
