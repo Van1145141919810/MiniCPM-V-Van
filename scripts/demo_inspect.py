@@ -71,14 +71,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("images", nargs="+")
     ap.add_argument("--out", default=str(ROOT / "eval" / "demo_out"))
-    ap.add_argument("--size", type=int, default=560)
+    ap.add_argument("--size", type=int, default=0,
+                    help="0=按张数自动（1-2张560，3张520，4-5张430）")
     ap.add_argument("--open", action="store_true")
     args = ap.parse_args()
 
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
-    paths = [Path(p).resolve() for p in args.images][:3]
-    size = args.size
+    paths = [Path(p).resolve() for p in args.images][:5]
+    if args.size:
+        size = args.size
+    else:
+        size = {1: 560, 2: 560, 3: 520}.get(len(paths), 430)
     n = len(paths)
 
     LINE = 34
