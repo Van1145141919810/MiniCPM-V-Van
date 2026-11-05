@@ -37,6 +37,15 @@ SAMPLES = ROOT / "data" / "samples"
 CROPS = ROOT / "eval" / "crops"
 LABELS = ROOT / "eval" / "labels.csv"
 
+# 允许从别处导入（如手机拍的图）
+import os
+if os.environ.get("MCPV_SRC"):
+    SAMPLES = Path(os.environ["MCPV_SRC"])
+if os.environ.get("MCPV_CROPS"):
+    CROPS = Path(os.environ["MCPV_CROPS"])
+if os.environ.get("MCPV_LABELS"):
+    LABELS = Path(os.environ["MCPV_LABELS"])
+
 SIDE = 384          # 和部署时送给模型的尺寸一致
 
 
@@ -49,10 +58,19 @@ def _square(img, cx, cy, half):
     return p
 
 
+def _crop_path(f: Path) -> str:
+    """整图样本的路径：在项目内用相对路径，外部用绝对路径。"""
+    try:
+        rel = f.resolve().relative_to(ROOT)
+        return "../" + rel.as_posix()
+    except ValueError:
+        return str(f.resolve())
+
+
 def build():
     CROPS.mkdir(parents=True, exist_ok=True)
     rows = []
-    files = sorted(f for f in SAMPLES.iterdir() if f.suffix.lower() == ".jpg")
+    files = sorted(f for f in SAMPLES.iterdir() if f.suffix.lower() in (".jpg", ".jpeg", ".png"))
 
     for f in files:
         img = imread_unicode(f)
@@ -69,7 +87,7 @@ def build():
             patch = cv2.resize(patch, (SIDE, SIDE), interpolation=cv2.INTER_AREA)
             out = CROPS / f"{f.stem}_w{i+1}.jpg"
             imwrite_unicode(out, patch, quality=95)
-            rows.append(dict(image_id=f.stem, crop=f"crops/{out.name}",
+            rows.append(dict(image_id=f.stem, crop=str(out.relative_to(ROOT / "eval")) if str(out).startswith(str(ROOT / "eval")) else f"crops/{out.name}",
                              source=f.name, kind="window_candidate",
                              box=f"{bx},{by},{bw},{bh}",
                              scenario="", gt_is_window="", gt_window_state="",
@@ -86,14 +104,14 @@ def build():
                 patch = cv2.resize(patch, (SIDE, SIDE), interpolation=cv2.INTER_AREA)
                 out = CROPS / f"{f.stem}_bg1.jpg"
                 imwrite_unicode(out, patch, quality=95)
-                rows.append(dict(image_id=f.stem, crop=f"crops/{out.name}",
+                rows.append(dict(image_id=f.stem, crop=str(out.relative_to(ROOT / "eval")) if str(out).startswith(str(ROOT / "eval")) else f"crops/{out.name}",
                                  source=f.name, kind="background",
                                  box="", scenario="", gt_is_window="",
                                  gt_window_state="", gt_glare="", note=""))
                 made += 1
 
         # --- 整图样本（单独一类，用于"整图级能力"统计）---
-        rows.append(dict(image_id=f.stem, crop=f"../data/samples/{f.name}",
+        rows.append(dict(image_id=f.stem, crop=_crop_path(f),
                          source=f.name, kind="full_image",
                          box="", scenario="", gt_is_window="",
                          gt_window_state="", gt_glare="", note=""))
