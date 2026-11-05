@@ -215,14 +215,16 @@ def main():
     ap.add_argument("--reps", type=int, default=1, help="每张图重复次数")
     ap.add_argument("--only", default="", help="逗号分隔的文件名")
     ap.add_argument("--no-vlm", action="store_true", help="只跑 CV 基线")
+    ap.add_argument("--labels", default="", help="别的标注表（如 labels_cmp.csv）")
     args = ap.parse_args()
 
-    if not LABELS.exists():
-        print(f"✗ 缺标注文件 {LABELS}")
+    labels_path = Path(args.labels) if args.labels else LABELS
+    if not labels_path.exists():
+        print(f"✗ 缺标注文件 {labels_path}")
         print("  先跑 python eval/make_labels.py 生成模板，人工填完再评测")
         return 2
 
-    with open(LABELS, encoding="utf-8-sig") as f:
+    with open(labels_path, encoding="utf-8-sig") as f:
         labels = list(csv.DictReader(f))
     only = [s.strip() for s in args.only.split(",") if s.strip()]
     if only:

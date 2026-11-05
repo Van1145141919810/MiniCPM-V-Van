@@ -14,8 +14,9 @@ RESULTS = EVAL / "results"
 
 
 def load_latest():
-    js = sorted(RESULTS.glob("*.json"))
-    cs = sorted(RESULTS.glob("*.csv"))
+    # 只认评测汇总（文件名是纯时间戳），排除 pixels_*.json 这类专项结果
+    js = sorted(f for f in RESULTS.glob("*.json") if not f.name.startswith("pixels_"))
+    cs = sorted(f for f in RESULTS.glob("*.csv") if not f.name.startswith("pixels_"))
     if not js or not cs:
         raise SystemExit("没有评测结果，先跑 eval/run_eval.py")
     return json.loads(js[-1].read_text(encoding="utf-8")), cs[-1]
@@ -121,6 +122,19 @@ def main():
     base = baselines(rows)
     latg = latency_groups(rows)
 
+    # 像素数→识别率曲线（如果跑过）
+    pix_tbl = ""
+    pix_files = sorted((EVAL / "results").glob("pixels_*.json"))
+    if pix_files:
+        pj = json.loads(pix_files[-1].read_text(encoding="utf-8"))
+        pl = ["| 有效像素 | ≈距离(m) | 召回(真窗答A) | 特异(非窗答B) | 准确率 |",
+              "|---|---|---|---|---|"]
+        for c in pj["curve"]:
+            pl.append("| {} | {} | {}% | {}% | {}% |".format(
+                c["side_px"], c["dist_m"], c["recall_正例答A"],
+                c["specificity_负例答B"], c["acc"]))
+        pix_tbl = "\n".join(pl)
+
     gt_states = {r["gt_window_state"] for r in rows}
     ws_degenerate = "open" not in gt_states
     if ws_degenerate:
@@ -225,6 +239,21 @@ def main():
 ### 3.4 分层表现
 
 {scen_table(summary.get('by_scenario', {}))}
+
+### 3.5 ★ 有效像素 → 识别率（回答文档 R01"远距信息不足"）
+
+把清晰窗户图先缩到 N×N 再放大回 384 送给模型，等于模拟"远处只剩 N 像素"。
+窗宽按 2 m 折算距离（f=1566 px）：
+
+{pix_tbl if pix_tbl else "_（未跑 eval/bench_pixels.py）_"}
+
+**怎么读这张表**：
+- **召回一直 100%** —— 真窗户再糊也不会被漏掉；
+- **特异度从 70% 掉到 45%** —— 越远它越"什么都说是窗户"；
+- 也就是说：**远距的主要风险是误报（把墙/树/车当窗），不是漏报。**
+
+⚠ 这是**合成降采样**，回答"信息量够不够"，不等于真实远距成像质量
+（大气、抖动、压缩、逆光都不在里面）。真实远距结论必须靠实拍。
 
 ## 4. 基线对照（回答文档 §3.1）
 
