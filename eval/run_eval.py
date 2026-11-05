@@ -69,6 +69,9 @@ P_OPEN = ("只看画面正中心的这扇窗户。它现在是打开的还是关
           "只回答一个字母：A=打开，B=关闭，C=看不清。")
 P_GLARE = ("只看画面正中心的这扇窗户。玻璃上有没有明显的反光（白亮的一片）？"
            "只回答一个字母：A=有，B=没有。")
+# 开放描述：不给选项，让模型自由说，再用关键词判定
+P_OPEN_DESC = "用不超过六个字描述画面正中心的主要物体。"
+WIN_WORDS = ("窗", "玻璃")          # 出现这些词就判为窗户
 
 
 # ══════════════════════════════════════════════════════════════
@@ -216,6 +219,8 @@ def main():
     ap.add_argument("--only", default="", help="逗号分隔的文件名")
     ap.add_argument("--no-vlm", action="store_true", help="只跑 CV 基线")
     ap.add_argument("--labels", default="", help="别的标注表（如 labels_cmp.csv）")
+    ap.add_argument("--mode", choices=["ab", "open"], default="ab",
+                    help="ab=闭集二选一（默认）；open=开放描述+关键词判定")
     args = ap.parse_args()
 
     labels_path = Path(args.labels) if args.labels else LABELS
@@ -255,14 +260,23 @@ def main():
                 rows.append(rec)
                 continue
 
-            a1, dt1, pt1, gen1 = ask(p, P_GATE)
-            a2, dt2, pt2, gen2 = ask(p, P_OPEN)
-            a3, dt3, pt3, gen3 = ask(p, P_GLARE)
+            if args.mode == "open":
+                a1, dt1, pt1, gen1 = ask(p, P_OPEN_DESC)
+                a2 = a3 = ""
+                dt2 = dt3 = 0.0
+                pt2 = pt3 = gen2 = gen3 = 0
+            else:
+                a1, dt1, pt1, gen1 = ask(p, P_GATE)
+                a2, dt2, pt2, gen2 = ask(p, P_OPEN)
+                a3, dt3, pt3, gen3 = ask(p, P_GLARE)
             rec.update(
                 ans_gate=a1, ans_open=a2, ans_glare=a3,
-                pred_is_window={"A": "1", "B": "0"}.get(letter(a1, "AB"), "?"),
-                pred_window_state=letter(a2, "ABC"),
-                pred_glare=letter(a3, "AB"),
+                pred_is_window=(
+                    ("1" if any(w in a1 for w in WIN_WORDS) else "0")
+                    if args.mode == "open"
+                    else {"A": "1", "B": "0"}.get(letter(a1, "AB"), "?")),
+                pred_window_state=("?" if args.mode == "open" else letter(a2, "ABC")),
+                pred_glare=("?" if args.mode == "open" else letter(a3, "AB")),
                 latency_s=round(dt1 + dt2 + dt3, 2),
                 latency_gate=round(dt1, 2),
                 tokens_prompt=pt1 + pt2 + pt3,
@@ -273,7 +287,8 @@ def main():
                   f"{rec['pred_glare']:<7}{rec['latency_s']:<9}"
                   f"{rec['tokens_prompt']}/{rec['tokens_gen']}")
 
-    csv_path = RESULTS / f"{stamp}.csv"
+    suffix = "_open" if args.mode == "open" else ""
+    csv_path = RESULTS / f"{stamp}{suffix}.csv"
     if rows:
         with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -281,9 +296,10 @@ def main():
             w.writerows(rows)
 
     summary = summarize(rows)
-    summary.update(model=MODEL, stamp=stamp, reps=args.reps,
+    summary.update(model=MODEL, stamp=stamp + suffix, reps=args.reps,
+                   mode=args.mode,
                    labels_file=str(LABELS.name))
-    json_path = RESULTS / f"{stamp}.json"
+    json_path = RESULTS / f"{stamp}{suffix}.json"
     json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                          encoding="utf-8")
 
