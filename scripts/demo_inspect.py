@@ -51,6 +51,7 @@ def main():
     ap.add_argument("image")
     ap.add_argument("--out", default=str(ROOT / "eval" / "demo_out"))
     ap.add_argument("--size", type=int, default=640)
+    ap.add_argument("--open", action="store_true", help="跑完自动打开图")
     args = ap.parse_args()
 
     src = Path(args.image).resolve()
@@ -89,6 +90,12 @@ def main():
     tmp.unlink(missing_ok=True)
     print(f"总耗时 {total:.2f}s")
     print(f"说明图 {out}")
+    if args.open:
+        try:
+            import os
+            os.startfile(str(out))          # Windows：用默认看图器打开
+        except Exception as e:
+            print(f"（自动打开失败：{e}）")
 
 
 if __name__ == "__main__":
