@@ -180,6 +180,47 @@ def main():
                 c["specificity_负例答B"], c["acc"]))
         pix_tbl = "\n".join(pl)
 
+    # 提示词敏感性（如果跑过 bench_prompt）
+    prompt_tbl = ""
+    pf = sorted((EVAL / "results").glob("prompt_*.json"))
+    if pf:
+        pj = json.loads(pf[-1].read_text(encoding="utf-8"))
+        pl = ["| 问法 | 召回 | 误报 | 准确率 | 说'是窗户'次数 |", "|---|---|---|---|---|"]
+        # 从明细里按真值拆开算召回/误报
+        det = pj.get("detail", [])
+        for v in ("v1_AB", "v2_BA", "v3_yesno", "v4_open"):
+            rs = [r for r in det if r["variant"] == v]
+            if not rs:
+                continue
+            pos = [r for r in rs if r["gt"] == "1"]
+            neg = [r for r in rs if r["gt"] == "0"]
+            if v == "v4_open":
+                hit = lambda r: "窗" in r["answer"]
+                rec = 100.0 * sum(1 for r in pos if hit(r)) / len(pos) if pos else 0
+                fpr = 100.0 * sum(1 for r in neg if hit(r)) / len(neg) if neg else 0
+                pl.append("| v4 开放描述（关键词判定）| %.1f%% | **%.1f%%** | 不适用 | %d/%d |"
+                          % (rec, fpr, sum(1 for r in rs if hit(r)), len(rs)))
+            else:
+                rec = 100.0 * sum(1 for r in pos if r["pred"] == "1") / len(pos) if pos else 0
+                fpr = 100.0 * sum(1 for r in neg if r["pred"] == "1") / len(neg) if neg else 0
+                acc = 100.0 * sum(1 for r in rs if r["pred"] == r["gt"]) / len(rs)
+                pl.append("| %s | %.1f%% | %.1f%% | **%.1f%%** | %d/%d |"
+                          % (v, rec, fpr, acc,
+                             sum(1 for r in rs if r["pred"] == "1"), len(rs)))
+        prompt_tbl = "\n".join(pl)
+
+    # 加载/内存/确定性（如果跑过 bench_load）
+    load_txt = ""
+    lf = sorted((EVAL / "results").glob("load_*.json"))
+    if lf:
+        lj = json.loads(lf[-1].read_text(encoding="utf-8"))
+        load_txt = ("| 项 | 值 |\n|---|---|\n"
+                    f"| 冷启动（含加载 1.8 GB 权重）| **{lj['cold_start_s']} s** |\n"
+                    f"| 热态单问 | {lj['warm_s']['mean']} s |\n"
+                    f"| 内存峰值（全部 ollama/llama 进程）| **{lj['memory_mb_after']} MB** |\n"
+                    f"| 结果确定性（同图连问 3 次，temperature=0）| "
+                    f"{'完全一致' if lj['deterministic'] else '不一致'} |")
+
     gt_states = {r["gt_window_state"] for r in rows}
     ws_degenerate = "open" not in gt_states
     if ws_degenerate:
@@ -300,6 +341,32 @@ def main():
 
 ⚠ 这是**合成降采样**，回答"信息量够不够"，不等于真实远距成像质量
 （大气、抖动、压缩、逆光都不在里面）。真实远距结论必须靠实拍。
+
+### 3.6 ★ 提示词敏感性（同一个模型，换个问法会怎样）
+
+{prompt_tbl}
+
+**三个发现：**
+
+1. **不是"赌字母位置"**：把 A/B 含义互换（v2），准确率从 71.1% 掉到 36.8%，
+   但它"说这是窗户"的次数从 24/38 涨到 **37/38**——说明它在按**语义**回答，
+   只是**语义上严重过度倾向"是窗户"**，且对措辞很敏感。
+2. **"是/不是"比"A/B"更稳**：准确率 **76.3% vs 71.1%**，误报 36% vs 44%。
+   **不改模型、只改写提示词就能涨 5 个百分点。**
+3. **开放描述最不容易误报**：让它自由描述，它给出
+   "空白墙面""电脑显示器""门框与门""红色圆形图案"——**描述本身是准的**；
+   按关键词判定时误报降到 **28%**，但会漏掉 2 张"墙面占主导"的正例
+   （这提示我们的真值对那 2 张可能偏宽松，需复查）。
+
+> 结论：**闭集二选一这个格式本身在制造错误。**
+> 下一步应改为"开放描述 + 结构化解析"，或至少把选项换成"是/不是"。
+
+### 3.7 加载时间 / 内存 / 确定性
+
+{load_txt}
+
+> ⚠ **Ollama 对完全相同的请求有 prompt 缓存**：同一张图重复问，延迟会降到 0.08 s。
+> 所以测时延**必须每张换图**，否则会得到严重低估的数字（我们踩过）。
 
 ## 4. 基线对照（回答文档 §3.1）
 
