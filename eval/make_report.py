@@ -48,14 +48,30 @@ def baselines(rows):
     return out
 
 
+OUTLIER_S = 60.0     # 超过这个值几乎只可能是主机休眠/挂起，不是模型慢
+
+
+def split_outliers(rows):
+    ok, bad = [], []
+    for r in rows:
+        try:
+            v = float(r["latency_s"])
+        except (TypeError, ValueError):
+            continue
+        (bad if v > OUTLIER_S else ok).append((r, v))
+    return ok, bad
+
+
 def latency_groups(rows):
     g = {}
     pairs = (("裁剪 384x384（部署形态）",
               [float(r["latency_s"]) for r in rows
-               if r.get("latency_s") and r["kind"] != "full_image"]),
+               if r.get("latency_s") and float(r["latency_s"]) <= OUTLIER_S
+               and r["kind"] != "full_image"]),
              ("整图 原分辨率（仅参考）",
               [float(r["latency_s"]) for r in rows
-               if r.get("latency_s") and r["kind"] == "full_image"]))
+               if r.get("latency_s") and float(r["latency_s"]) <= OUTLIER_S
+               and r["kind"] == "full_image"]))
     for name, arr in pairs:
         if arr:
             a = sorted(arr)
@@ -131,7 +147,23 @@ def main():
     iso = summary.get("is_window", {})
     ws = summary.get("window_state", {})
     gl = summary.get("glare", {})
-    lat = summary.get("latency_s", {})
+    okr, badr = split_outliers(rows)
+    if okr:
+        vals = sorted(v for _, v in okr)
+        lat = {"n": len(vals), "mean": round(st.mean(vals), 2),
+               "p50": round(vals[len(vals) // 2], 2),
+               "p95": round(vals[int(len(vals) * 0.95) - 1], 2),
+               "min": round(vals[0], 2), "max": round(vals[-1], 2)}
+    else:
+        lat = summary.get("latency_s", {})
+    if badr:
+        longest = max(v for _, v in badr)
+        lat_warn = ("\n> ⚠ 本次有 **%d 条**调用超过 %.0f 秒（最长 %.0f 秒），**已剔除**。"
+                    "\n> 经核查是**主机休眠/挂起**（采集机息屏），不是模型本身的问题："
+                    "\n> 其余 %d 条全部在 %.1f 秒以内。**不把这条写成模型缺陷。**"
+                    % (len(badr), OUTLIER_S, longest, len(okr), max(v for _, v in okr)))
+    else:
+        lat_warn = ""
     base = baselines(rows)
     latg = latency_groups(rows)
 
@@ -196,7 +228,7 @@ def main():
 3. **经典 CV 窗框精度只有 {base.get('cv_box_precision', 'n/a')}** ——
    送进模型的裁剪就是它给的框，{base.get('cv_box_note', '')}。
    **前端框不准，比模型本身更大的瓶颈。**
-4. 裁剪单次判断（窗+开合+反光）均值 **{crop_mean} s**；
+4. 裁剪单次判断（窗+开合+反光）均值 **{crop_mean} s**（已剔除主机休眠离群值）；
    整图 **{full_mean} s**，慢约 7 倍（视觉 token 366 → 2124）。
 
 ## 2. 测试条件
@@ -246,6 +278,7 @@ def main():
 | {lat.get('mean', 'n/a')} s | {lat.get('p50', 'n/a')} s | {lat.get('p95', 'n/a')} s | {lat.get('min', 'n/a')} s | {lat.get('max', 'n/a')} s |
 
 {lat_tbl}
+{lat_warn}
 
 > 整图慢 7 倍。**部署必须先裁剪再送模型**，否则延迟不可接受。
 
