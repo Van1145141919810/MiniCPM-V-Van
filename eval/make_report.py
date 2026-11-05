@@ -20,9 +20,12 @@ def load_pick(stamp):
 
 
 def load_latest():
-    # 只认评测汇总（文件名是纯时间戳），排除 pixels_*.json 这类专项结果
-    js = sorted(f for f in RESULTS.glob("*.json") if not f.name.startswith("pixels_"))
-    cs = sorted(f for f in RESULTS.glob("*.csv") if not f.name.startswith("pixels_"))
+    # 只认"评测汇总"：文件名必须是 <8位日期>_<6位时间>[_open].json
+    # 这样 pixels_/prompt_/load_/filter_/combined_/segformer_ 等专项结果都会被排除
+    import re as _re
+    pat = _re.compile(r"^\d{8}_\d{6}(_open)?\.(json|csv)$")
+    js = sorted(f for f in RESULTS.glob("*.json") if pat.match(f.name))
+    cs = sorted(f for f in RESULTS.glob("*.csv") if pat.match(f.name))
     if not js or not cs:
         raise SystemExit("没有评测结果，先跑 eval/run_eval.py")
     return json.loads(js[-1].read_text(encoding="utf-8")), cs[-1]
