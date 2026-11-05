@@ -226,7 +226,8 @@ def main():
         labels = list(csv.DictReader(f))
     only = [s.strip() for s in args.only.split(",") if s.strip()]
     if only:
-        labels = [r for r in labels if r["file"] in only]
+        labels = [r for r in labels if Path(r["crop"]).name in only
+                  or r["image_id"] in only]
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -237,7 +238,8 @@ def main():
     print("-" * 62)
 
     for lb in labels:
-        p = SAMPLES / lb["file"]
+        # labels.csv 里 crop 是相对 eval/ 的路径（裁剪在 crops/，整图在 ../data/samples/）
+        p = (EVAL / lb["crop"]).resolve()
         if not p.exists():
             print(f"  ✗ 缺图 {p}")
             continue
@@ -265,7 +267,7 @@ def main():
                 tokens_gen=gen1 + gen2 + gen3,
             )
             rows.append(rec)
-            print(f"{lb['file']:<14}{rec['pred_is_window']:<6}{rec['pred_window_state']:<6}"
+            print(f"{Path(lb['crop']).stem:<16}{rec['pred_is_window']:<6}{rec['pred_window_state']:<6}"
                   f"{rec['pred_glare']:<7}{rec['latency_s']:<9}"
                   f"{rec['tokens_prompt']}/{rec['tokens_gen']}")
 
