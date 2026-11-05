@@ -38,25 +38,14 @@ from mcpv.cv import imread_unicode, imwrite_unicode      # noqa: E402
 MODEL = "openbmb/minicpm-v4.7:1b"
 OLLAMA = "http://127.0.0.1:11434/api/generate"
 
-# (显示名, 提示词, 允许的字母)
-QS = [
-    ("整体描述", "用不超过十个字描述画面正中心的主要物体。", None),
-    ("是不是窗户", "只看画面正中心的主要物体。它是窗户吗？"
-                   "只回答一个字母：A=是窗户，B=不是窗户。", "AB"),
-    ("开还是关", "只看画面正中心的这扇窗户。它现在是打开的还是关闭的？"
-                 "只回答一个字母：A=打开，B=关闭，C=看不清。", "ABC"),
-    ("有没有反光", "只看画面正中心的这扇窗户。玻璃上有没有明显的反光（白亮的一片）？"
-                   "只回答一个字母：A=有，B=没有。", "AB"),
-]
+# 提示词统一从 src/mcpv/prompts.py 取
+from mcpv.prompts import QUESTIONS, MEANING, PROMPT_VERSION   # noqa: E402
+
+# 演示顺序：先描述，再三个判定
+QS = [(QUESTIONS[k][0], QUESTIONS[k][1], QUESTIONS[k][2])
+      for k in ("describe", "is_window", "window_state", "glare")]
 
 KIND = {"AB": {"A": "是", "B": "否"}, }
-MEAN = {
-    "是不是窗户": {"A": "是窗户", "B": "不是窗户", "?": "没答对"},
-    "开还是关": {"A": "打开", "B": "关闭", "C": "看不清", "?": "没答对"},
-    "有没有反光": {"A": "有反光", "B": "没反光", "?": "没答对"},
-}
-
-
 def ask(p: Path, prompt: str):
     body = json.dumps({"model": MODEL, "prompt": prompt,
                        "images": [base64.b64encode(p.read_bytes()).decode()],
@@ -107,7 +96,8 @@ def main():
         tmp = outdir / "_tmp.jpg"
         imwrite_unicode(tmp, img, quality=95)
         total = 0.0
-        for i, (label, prompt, allowed) in enumerate(QS):
+        for i, (key, (label, prompt, allowed)) in enumerate(
+                zip(("describe", "is_window", "window_state", "glare"), QS)):
             ans, dt = ask(tmp, prompt)
             total += dt
             y = size + LINE * (i + 1)
@@ -116,7 +106,7 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 235, 255), 2)
             else:
                 L = next((c for c in ans.upper() if c in allowed), "?")
-                word = MEAN.get(label, {}).get(L, L)
+                word = MEANING.get(key, {}).get(L, L)
                 cv2.putText(canvas, f"{label}: {word}", (8, y),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.58,
                             (80, 230, 80) if L != "?" else (80, 80, 240), 2)

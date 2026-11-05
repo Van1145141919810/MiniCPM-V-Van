@@ -18,11 +18,19 @@ r"""MiniCPM-V 的"语义层"：判断这块区域是不是窗户、窗开着还�
 import numpy as np
 
 from .vlm import ask_crop
+from .prompts import (P_IS_WINDOW, P_WINDOW_STATE, P_GLARE, P_DESCRIBE)
 
-Q_KIND = "画面正中心主要是一扇窗户吗？只回答一个字母：A（是窗户）或 B（其他东西）。"
-Q_OPEN = "画面正中心那个窗户是开着的吗？只回答一个字母：A（开着）或 B（关着）。"
-Q_GLARE = "这块玻璃上有明显的反光（刺眼的白光）吗？只回答一个字母：C（有）或 D（没有）。"
-Q_NOTE = "用一句话（不超过20字）描述画面正中心的东西。"
+# ★ 2026-11-05 修正：这四个问题原来在这里另写了一套措辞，和评测脚本
+#   eval/run_eval.py 里的**不是同一句话** ——
+#     线上"反光"问的是 C/D，评测问的是 A/B；
+#     线上"开合"只给 2 个选项，评测给 3 个（多一个"看不清"）。
+#   后果：**评测出来的数字并不描述线上实际问法**，两边对不上。
+#   现在统一到评测验证过的那一套（见 prompts.py，版本 v1_20261105）。
+#   以后改提示词只改 prompts.py 一处。
+Q_KIND = P_IS_WINDOW
+Q_OPEN = P_WINDOW_STATE
+Q_GLARE = P_GLARE
+Q_NOTE = P_DESCRIBE
 # 目标定义（用户 2026-11-04 明确）：红圆必须是【贴在窗户上的】，贴在墙/地/招牌上都算错。
 # 但当前测试集是贴在白纸上的，所以用 config.REQUIRE_ON_WINDOW 控制是否强制这一条。
 Q_ON_WINDOW = ("画面正中心的红色物体，是不是贴在【窗户玻璃】或【贴在窗上的纸】上？"

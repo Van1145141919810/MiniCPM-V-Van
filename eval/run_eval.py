@@ -63,12 +63,11 @@ OLLAMA = "http://127.0.0.1:11434/api/generate"
 MODEL = "openbmb/minicpm-v4.7:1b"
 
 # ── 提示词：闭集单字母（我们实测最稳的形式；开放问答会乱答）──────
-P_GATE = ("只看画面正中心的主要物体。它是窗户吗？"
-          "只回答一个字母：A=是窗户，B=不是窗户。")
-P_OPEN = ("只看画面正中心的这扇窗户。它现在是打开的还是关闭的？"
-          "只回答一个字母：A=打开，B=关闭，C=看不清。")
-P_GLARE = ("只看画面正中心的这扇窗户。玻璃上有没有明显的反光（白亮的一片）？"
-           "只回答一个字母：A=有，B=没有。")
+# 提示词统一从 src/mcpv/prompts.py 取，避免"演示说的"和"评测说的"不一致
+from mcpv.prompts import (P_IS_WINDOW as P_GATE,
+                          P_WINDOW_STATE as P_OPEN,
+                          P_GLARE,
+                          PROMPT_VERSION)
 # 开放描述：不给选项，让模型自由说，再用关键词判定
 P_OPEN_DESC = "用不超过六个字描述画面正中心的主要物体。"
 WIN_WORDS = ("窗", "玻璃")          # 出现这些词就判为窗户
