@@ -42,6 +42,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from mcpv.cv import imread_unicode                         # noqa: E402
+from mcpv.tracker_core import TemplateTracker              # noqa: E402
 
 F1920 = 1566.1
 REAL_M = 0.20
@@ -175,6 +176,8 @@ def main():
              "pu": None, "pv": None, "score": 0.0, "ambig": 0.0}
     cands = []
     last_cands = []
+    trk = TemplateTracker()      # 模板+光流跟踪器
+    frame_now = [None]           # 当前帧（do_confirm 要用）
 
     writer = None
     if a.record:
@@ -200,7 +203,9 @@ def main():
                       "vel": (0.0, 0.0), "last_seen": time.time(),
                       "lost": 0.0, "pu": c0["cx"], "pv": c0["cy"],
                       "score": 1.0, "ambig": 0.0})
-        print(f"  确认候选 #{selected+1}  d={c0['d']:.1f}px")
+        trk.init(frame_now[0], (c0["cx"], c0["cy"]),
+                 half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
+        print(f"  确认候选 #{selected+1}  d={c0['d']:.1f}px  跟踪器已初始化")
         return True
 
     def on_mouse(e, x, y, flags, param):
@@ -251,6 +256,7 @@ def main():
         if occluded:
             text(frame, "OCCLUDED", (12, WIN_H - 70), 0.8, (60, 200, 255), 2)
 
+        frame_now[0] = frame
         cands = detect_reds(frame)
         last_cands = cands
 
@@ -269,59 +275,38 @@ def main():
                 enter("APPROACH", "跟踪稳定")
 
         elif state in ("APPROACH", "RECAPTURE"):
-            pu = track["u"] if track["u"] is not None else 0.0
-            pv = track["v"] if track["v"] is not None else 0.0
-            if track["lost"] > 0.05:
-                pu += track["vel"][0] * track["lost"]
-                pv += track["vel"][1] * track["lost"]
-            track["pu"], track["pv"] = pu, pv
-            eff = max(search_radius(track["lost"]), 40)
-
-            scored = []
-            for c in cands:
-                if math.hypot(c["cx"] - pu, c["cy"] - pv) > eff:
-                    continue
-                scored.append((score_cand(c, pu, pv, track["d"], eff), c))
-            scored.sort(key=lambda x: -x[0])
-
-            if scored and scored[0][0] >= SCORE_MIN:
-                s, c = scored[0]
-                second = scored[1][0] if len(scored) > 1 else 0.0
-                is_amb = (len(scored) > 1 and (s - second) / s < AMBIG_RATIO)
-
-                dtl = now - track["last_seen"] if track["last_seen"] else dt
-                if track["u"] is not None and dtl > 0.02:
-                    track["vel"] = ((c["cx"] - track["u"]) / dtl,
-                                    (c["cy"] - track["v"]) / dtl)
-                track["hist"].append((c["cx"], c["cy"], c["d"]))
-                track["hist"] = track["hist"][-5:]
-                h = track["hist"]
-                track["u"] = sum(p[0] for p in h) / len(h)
-                track["v"] = sum(p[1] for p in h) / len(h)
-                track["d"] = sum(p[2] for p in h) / len(h)
-                track["last_seen"] = now
-                track["lost"] = 0.0
-                track["score"] = s
-                track["ambig"] = 1 - (second / s if s > 0 else 1)
-                speed = 0.5 if is_amb else 1.0
-                warn = ("AMBIGUOUS: two look alike -- T=confirm Esc=re-pick"
-                        if is_amb else "")
-                if state == "RECAPTURE":
-                    enter("APPROACH",
-                          f"重捕获成功 score={s:.2f}"
-                          + (f"  ★歧义 best={s:.2f} second={second:.2f}"
-                             if is_amb else ""))
-            else:
-                track["lost"] = (now - track["last_seen"]
-                                 if track["last_seen"] else 0.0)
-                if track["lost"] > 0.3 and state == "APPROACH":
-                    enter("RECAPTURE", f"丢失 {track['lost']:.1f}s，扩大搜索")
-                speed = (1.0 if track["lost"] < 1.0 else
-                         0.5 if track["lost"] < 3.0 else 0.2)
-                warn = (f"LOST {track['lost']:.1f}s  R="
-                        f"{search_radius(track['lost'])}px -- still flying")
-                if track["lost"] > 8.0:
-                    enter("PAUSE", f"丢失 {track['lost']:.1f}s 仍找不到")
+            # ★ 用模板+光流跟踪器保持身份（不再用"检测+关联"）
+            if frame_now[0] is not None and trk.tmpl is not None:
+                ok, cen, score = trk.update(frame_now[0], dt, d_est=track['d'])
+                if ok:
+                    track["u"], track["v"] = cen
+                    track["score"] = score
+                    track["lost"] = 0.0
+                    # 尺寸仍用检测量（跟踪器只给位置）
+                    near = min(cands, key=lambda c: math.hypot(
+                        c["cx"] - cen[0], c["cy"] - cen[1])) if cands else None
+                    if near and math.hypot(near["cx"] - cen[0],
+                                           near["cy"] - cen[1]) < max(20, near["d"]):
+                        track["hist"].append((near["cx"], near["cy"], near["d"]))
+                        track["hist"] = track["hist"][-5:]
+                        h = track["hist"]
+                        track["d"] = sum(q[2] for q in h) / len(h)
+                    speed = 1.0
+                    warn = ""
+                    if state == "RECAPTURE":
+                        enter("APPROACH", f"重捕获成功 score={score:.2f}")
+                else:
+                    cen = trk.predict(frame_now[0], dt)
+                    track["u"], track["v"] = cen
+                    track["lost"] = trk.lost_s
+                    if track["lost"] > 0.3 and state == "APPROACH":
+                        enter("RECAPTURE", f"丢失 {track['lost']:.1f}s，光流预测中")
+                    speed = (1.0 if track["lost"] < 1.0 else
+                             0.5 if track["lost"] < 3.0 else 0.2)
+                    warn = (f"LOST {track['lost']:.1f}s  score={score:.2f}"
+                            f"  R={trk._pad()}px -- still flying")
+                    if track["lost"] > 8.0:
+                        enter("PAUSE", f"丢失 {track['lost']:.1f}s 仍找不到")
 
             if state == "APPROACH" and track["d"] >= D_HANDOFF:
                 enter("HANDOFF", f"d_px={track['d']:.1f} >= {D_HANDOFF:.1f}")
@@ -348,7 +333,7 @@ def main():
             f"dist   {(f*REAL_M/track['d'] if track['d']>0 else 0):5.1f} m",
             f"speed  {(4.0*speed if state in ('APPROACH','RECAPTURE') and not manual and not pause else 0):.1f} m/s",
             f"lost   {track['lost']:4.1f} s   R={search_radius(track['lost'])} px",
-            f"score  {track['score']:.2f}   ambig {track['ambig']:.2f}",
+            f"score  {track['score']:.2f}   lost {track['lost']:.1f}s",
             f"cand   {len(cands)}",
         ]
         cv2.rectangle(vis, (0, 50), (370, 50 + 24 * len(rows) + 10),

@@ -147,7 +147,7 @@ class TemplateTracker:
             self._refresh_features(gray)
         return self.centre
 
-    def update(self, frame, dt=0.1):
+    def update(self, frame, dt=0.1, d_est=None):
         """正常更新：多尺度模板匹配。返回 (ok, centre, score)。"""
         if self.tmpl is None or self.centre is None:
             return False, self.centre, 0.0
@@ -189,7 +189,11 @@ class TemplateTracker:
         red_ok = False
         if cen is not None:
             cx, cy = int(cen[0]), int(cen[1])
-            h2 = max(3, int(self.half * 0.8))
+            # ★ 取样窗口必须贴合目标实际大小：
+            #   50 m 时红点只有 ~12 像素，若按模板尺寸取样，
+            #   红色占比永远达不到阈值 → 会被全部拒绝（实测立刻判丢失）。
+            dd = d_est if (d_est and d_est > 2) else (self.half * 1.6)
+            h2 = max(2, int(round(dd * 0.75)))
             x0c, y0c = max(0, cx - h2), max(0, cy - h2)
             x1c = min(frame.shape[1], cx + h2)
             y1c = min(frame.shape[0], cy + h2)
@@ -199,7 +203,10 @@ class TemplateTracker:
                 red = cv2.bitwise_or(
                     cv2.inRange(ph, (0, 90, 45), (14, 255, 255)),
                     cv2.inRange(ph, (166, 90, 45), (180, 255, 255)))
-                red_ok = (red.sum() / 255.0) >= max(2, 0.18 * patch.shape[0] * patch.shape[1])
+                nred = red.sum() / 255.0
+                # 期望面积 ≈ π(d/2)^2；只要达到期望的 25% 就算"中心是红的"
+                expect = max(4.0, 3.1416 * (dd / 2.0) ** 2)
+                red_ok = nred >= max(3.0, 0.25 * expect)
 
         ok = score >= 0.45 and red_ok
         if ok:
