@@ -1,0 +1,46 @@
+{
+  "transitions": [
+    {
+      "t": 4.37,
+      "from": "ACQUIRE",
+      "to": "TRACK",
+      "why": "人工确认"
+    },
+    {
+      "t": 5.17,
+      "from": "TRACK",
+      "to": "APPROACH",
+      "why": "跟踪稳定，开始接近"
+    },
+    {
+      "t": 9.63,
+      "from": "APPROACH",
+      "to": "MANUAL",
+      "why": "人接管"
+    },
+    {
+      "t": 16.19,
+      "from": "MANUAL",
+      "to": "APPROACH",
+      "why": "T 恢复追踪"
+    },
+    {
+      "t": 20.3,
+      "from": "APPROACH",
+      "to": "MANUAL",
+      "why": "人接管"
+    },
+    {
+      "t": 24.8,
+      "from": "MANUAL",
+      "to": "APPROACH",
+      "why": "T 恢复追踪"
+    },
+    {
+      "t": 28.78,
+      "from": "APPROACH",
+      "to": "HANDOFF",
+      "why": "d_px=15.0 ≥ 15.0"
+    }
+  ]
+}

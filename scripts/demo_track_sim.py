@@ -114,6 +114,8 @@ def main():
     ap.add_argument("--record", default="", help="录成 mp4 的路径")
     ap.add_argument("--duration", type=float, default=0,
                     help="跑多久自动退出（0=手动）；用于录制")
+    ap.add_argument("--pick", type=int, default=-1,
+                    help="自动确认时选第几个候选（0=最大）；-1=用默认")
     ap.add_argument("--noise-dots", type=int, default=2,
                     help="额外画几个红色干扰候选")
     a = ap.parse_args()
@@ -148,9 +150,11 @@ def main():
     confirmed = False
     selected = None            # 选中的候选 index
     holder = {"u": None, "v": None, "d": 0.0, "hist": []}
+    speed_cap = [1.0]      # 1.0=全速，0.5=降速
     manual = False
     pause = False
     lost_s = 0.0
+    stall = {"s": 0.0, "ref_d": None, "ref_t": 0.0, "cnt": 0}   # 尺寸停滞检测
     log = []
     writer = None
     if a.record:
@@ -172,7 +176,8 @@ def main():
 
     def on_mouse(e, x, y, flags, param):
         nonlocal selected, last_box
-        if e == cv2.EVENT_LBUTTONDOWN and last_box:
+        # 只在 ACQUIRE/PAUSE 允许选目标，其他状态点击无效（防止误以为能换目标）
+        if e == cv2.EVENT_LBUTTONDOWN and last_box and state in ("ACQUIRE", "PAUSE"):
             for i, c in enumerate(last_box):
                 bx, by, bw, bh = c["box"]
                 if bx - 8 <= x <= bx + bw + 8 and by - 8 <= y <= by + bh + 8:
@@ -213,7 +218,10 @@ def main():
         # ── 3. 状态机 ──────────────────────────────────────
         if state == "ACQUIRE":
             if a.auto and el > 1.5 and cands:
-                selected = 0
+                selected = a.pick if 0 <= a.pick < len(cands) else 0
+                # 锁哪个就把 holder 初始化到它，模拟"锁错目标"
+                c0 = cands[selected]
+                holder["u"], holder["v"], holder["d"] = c0["cx"], c0["cy"], c0["d"]
                 confirmed = True
                 enter("TRACK", "自动确认（--auto）")
             elif selected is not None and cands:
@@ -251,6 +259,23 @@ def main():
             if lost_s > 5.0:
                 enter("PAUSE", "丢失超过 5 s")
 
+            # ★ 尺寸增长自检：接近时红点必须变大；不变大 = 跟错目标
+            if not manual and not pause and holder["d"] > 0:
+                if stall["ref_d"] is None:
+                    stall["ref_d"], stall["ref_t"] = holder["d"], now
+                grew = holder["d"] > stall["ref_d"] * 1.08      # 增长 8% 才算
+                if grew:
+                    stall["ref_d"], stall["ref_t"] = holder["d"], now
+                    stall["s"] = 0.0
+                else:
+                    stall["s"] = now - stall["ref_t"]
+                    if stall["s"] > 3.0:
+                        # 只降速，不打断（对应文档"偏离只降速 50%"）
+                        speed_cap[0] = 0.5
+                    if stall["s"] > 6.0:
+                        enter("PAUSE", f"目标 {stall['s']:.1f}s 未变大，疑似跟错")
+                        stall.update({"s": 0.0, "ref_d": None, "ref_t": 0.0})
+
         # ── 4. 绘制 ────────────────────────────────────────
         vis = frame.copy()
         for i, c in enumerate(cands[:6]):
@@ -274,7 +299,8 @@ def main():
         info = [
             f"d_px      {dd:6.1f}  (target {D_HANDOFF_PX:.1f})",
             f"dist_est  {est:6.1f} m",
-            f"speed     {4.0 if state=='APPROACH' and not manual and not pause else 0:.1f} m/s",
+            f"speed     {4.0*speed_cap[0] if state=='APPROACH' and not manual and not pause else 0:.1f} m/s",
+            f"stall     {stall['s']:4.1f} s" + ("  << CHECK" if stall['s'] > 3 else ""),
             f"candidates {len(cands)}",
         ]
         cv2.rectangle(vis, (0, 54), (330, 54 + 26 * len(info) + 12),
