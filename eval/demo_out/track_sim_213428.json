@@ -1,0 +1,16 @@
+{
+  "transitions": [
+    {
+      "t": 1.54,
+      "from": "ACQUIRE",
+      "to": "TRACK",
+      "why": "自动确认（--auto）"
+    },
+    {
+      "t": 2.36,
+      "from": "TRACK",
+      "to": "APPROACH",
+      "why": "跟踪稳定，开始接近"
+    }
+  ]
+}

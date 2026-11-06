@@ -1,0 +1,22 @@
+{
+  "transitions": [
+    {
+      "t": 1.54,
+      "from": "ACQUIRE",
+      "to": "TRACK",
+      "why": "自动确认（--auto）"
+    },
+    {
+      "t": 2.39,
+      "from": "TRACK",
+      "to": "APPROACH",
+      "why": "跟踪稳定，开始接近"
+    },
+    {
+      "t": 14.91,
+      "from": "APPROACH",
+      "to": "HANDOFF",
+      "why": "d_px=15.3 ≥ 15.0"
+    }
+  ]
+}
