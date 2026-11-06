@@ -35,15 +35,14 @@ import cv2
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from mcpv.cv import imread_unicode                         # noqa: E402
+from mcpv.prompts import SCENE_PROMPT, SCENE_PROMPT_VERSION  # noqa: E402
+
+PROMPT = SCENE_PROMPT
 
 MODEL = "openbmb/minicpm-v4.7:1b"
 OLLAMA = "http://127.0.0.1:11434/api/generate"
 LOG = ROOT / "eval" / "results" / "scene_log.jsonl"
 
-PROMPT = ("这是一张建筑外立面的照片。请用两三句话回答四件事："
-          "1) 大概有几层楼；2) 大概有多少扇窗户；"
-          "3) 窗户是开着还是关着；4) 有没有被树或其它东西遮挡。"
-          "不要解释，直接描述你看到的。")
 
 
 def main():
@@ -97,7 +96,7 @@ def main():
                             "image": src.name, "orig": [w, h],
                             "sent": [sent.shape[1], sent.shape[0]],
                             "latency_s": round(dt, 1),
-                            "prompt_version": "scene_v1",
+                            "prompt_version": SCENE_PROMPT_VERSION,
                             "answer": ans}, ensure_ascii=False) + "\n")
 
     if a.open:

@@ -35,13 +35,12 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from mcpv.cv import imread_unicode                         # noqa: E402
+from mcpv.prompts import SCENE_PROMPT                     # noqa: E402
+
+PROMPT = SCENE_PROMPT
 
 MODEL = "openbmb/minicpm-v4.7:1b"
 OLLAMA = "http://127.0.0.1:11434/api/generate"
-PROMPT = ("这是一张建筑外立面的照片。请用两三句话回答四件事："
-          "1) 大概有几层楼；2) 大概有多少扇窗户；"
-          "3) 窗户是开着还是关着；4) 有没有被树或其它东西遮挡。"
-          "不要解释，直接描述你看到的。")
 
 S = ROOT / "data" / "samples"
 W = Path(r"D:\Desktop\window")
@@ -128,7 +127,7 @@ def main():
         if p.name in FAIL:
             d.rectangle([0, 0, CELL_W - 1, canvas.height - 1],
                         outline=(230, 60, 60), width=6)
-            d.text((12, IMG_H + 150), "⚠ 失败案例：这不是建筑，模型却编造了楼层与窗数",
+            d.text((12, IMG_H + 150), "⚠ 部分失败：概述认对了（办公空间），但五项退化成照抄问题",
                    font=f_tag, fill=(255, 90, 90))
         tiles.append(canvas)
 
@@ -146,8 +145,8 @@ def main():
         sheet.paste(t, (PAD + c * (CELL_W + PAD), 46 + PAD + r * (ch + PAD)))
 
     dd.text((PAD + 4, sheet.height - 40),
-            "9/10 可用；红框那张是负例（室内），模型把非建筑也描述成建筑——"
-            "说明输入需先做粗筛，或提示词需允许它回答『这不是建筑』",
+            "9/10 可用。红框那张：**加概述后已认出是「办公空间」**（此前会编成两层楼），"
+            "但结构性五项退化成照抄问题——说明非建筑图不适合这套五项模板",
             font=ImageFont.truetype(FONT, 17), fill=(255, 120, 120))
     out = ROOT / "eval" / "demo_out" / "scene_demo_10.jpg"
     out.parent.mkdir(parents=True, exist_ok=True)
