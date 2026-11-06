@@ -1,0 +1,22 @@
+{
+  "transitions": [
+    {
+      "t": 1.53,
+      "from": "ACQUIRE",
+      "to": "TRACK",
+      "why": "自动确认（--auto）"
+    },
+    {
+      "t": 2.37,
+      "from": "TRACK",
+      "to": "APPROACH",
+      "why": "跟踪稳定，开始接近"
+    },
+    {
+      "t": 10.44,
+      "from": "APPROACH",
+      "to": "PAUSE",
+      "why": "目标 8.0s 未变大，疑似跟错"
+    }
+  ]
+}

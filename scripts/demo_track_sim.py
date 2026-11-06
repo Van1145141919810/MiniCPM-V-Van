@@ -98,6 +98,31 @@ def detect_reds(bgr, min_area=3):
     return out
 
 
+def draw_dot_subpixel(frame, cx, cy, d_px, color=(30, 30, 205), S=4):
+    """按精确直径画圆：4x 超采样再缩回，避免整数量化（半径只能取整数）。
+
+    为什么必须这样：cv2.circle 的半径是整数，3.1px 和 5.0px 会画成同样大小，
+    模拟里红点"该长大却不变大"，会误触尺寸自检。
+    """
+    r = max(0.5, d_px / 2.0)
+    half = int(r) + 3
+    size = 2 * half + 1
+    x0, y0 = int(cx) - half, int(cy) - half
+    H, W = frame.shape[:2]
+    if x0 < 0 or y0 < 0 or x0 + size > W or y0 + size > H:
+        return frame
+    big = np.zeros((size * S, size * S, 3), np.uint8)
+    ccx, ccy = (cx - x0) * S, (cy - y0) * S
+    cv2.circle(big, (int(round(ccx)), int(round(ccy))),
+               int(round(r * S)), color, -1, lineType=cv2.LINE_AA)
+    small = cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
+    mask = small.any(axis=2)
+    region = frame[y0:y0 + size, x0:x0 + size]
+    region[mask] = small[mask]
+    frame[y0:y0 + size, x0:x0 + size] = region
+    return frame
+
+
 def draw_corners(img, box, color, thick=2, pad=4):
     x, y, w, h = box
     x0, y0, x1, y1 = x - pad, y - pad, x + w + pad, y + h + pad
@@ -114,6 +139,7 @@ def main():
     ap.add_argument("--record", default="", help="录成 mp4 的路径")
     ap.add_argument("--duration", type=float, default=0,
                     help="跑多久自动退出（0=手动）；用于录制")
+    ap.add_argument("--debug", action="store_true", help="打印每帧诊断")
     ap.add_argument("--pick", type=int, default=-1,
                     help="自动确认时选第几个候选（0=最大）；-1=用默认")
     ap.add_argument("--noise-dots", type=int, default=2,
@@ -206,8 +232,7 @@ def main():
         # 目标位置：随接近做轻微平移，模拟无人机在动
         tx = int(WIN_W * 0.62 + 18 * math.sin(el * 1.1))
         ty = int(WIN_H * 0.40 + 10 * math.cos(el * 1.7))
-        cv2.circle(frame, (tx, ty), max(1, int(round(d_px / 2))),
-                   (30, 30, 205), -1, lineType=cv2.LINE_AA)
+        draw_dot_subpixel(frame, tx, ty, d_px)
         for (nx, ny) in noise:
             cv2.circle(frame, (nx, ny), 1, (45, 45, 190), -1, lineType=cv2.LINE_AA)
 
@@ -259,20 +284,30 @@ def main():
             if lost_s > 5.0:
                 enter("PAUSE", "丢失超过 5 s")
 
+            # 调试：每 0.5 秒打印一次
+            if not hasattr(main, "_dbg_t"):
+                main._dbg_t = 0.0
+            if a.debug and now - main._dbg_t > 0.5:
+                main._dbg_t = now
+                print(f"    [dbg] t={el:4.1f} prog={prog[0]:.2f} dist={dist:5.1f} "
+                      f"holder_d={holder['d']:5.1f} stall={stall['s']:4.1f} "
+                      f"ref_d={stall['ref_d'] if stall['ref_d'] is None else round(stall['ref_d'],1)} "
+                      f"ncand={len(cands)}")
+
             # ★ 尺寸增长自检：接近时红点必须变大；不变大 = 跟错目标
             if not manual and not pause and holder["d"] > 0:
                 if stall["ref_d"] is None:
                     stall["ref_d"], stall["ref_t"] = holder["d"], now
-                grew = holder["d"] > stall["ref_d"] * 1.08      # 增长 8% 才算
+                grew = holder["d"] > stall["ref_d"] * 1.05      # 增长 5% 才算
                 if grew:
                     stall["ref_d"], stall["ref_t"] = holder["d"], now
                     stall["s"] = 0.0
                 else:
                     stall["s"] = now - stall["ref_t"]
-                    if stall["s"] > 3.0:
+                    if stall["s"] > 4.0:
                         # 只降速，不打断（对应文档"偏离只降速 50%"）
                         speed_cap[0] = 0.5
-                    if stall["s"] > 6.0:
+                    if stall["s"] > 8.0:
                         enter("PAUSE", f"目标 {stall['s']:.1f}s 未变大，疑似跟错")
                         stall.update({"s": 0.0, "ref_d": None, "ref_t": 0.0})
 
