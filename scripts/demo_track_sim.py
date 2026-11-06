@@ -140,6 +140,8 @@ def main():
     ap.add_argument("--duration", type=float, default=0,
                     help="跑多久自动退出（0=手动）；用于录制")
     ap.add_argument("--debug", action="store_true", help="打印每帧诊断")
+    ap.add_argument("--guard-stop", action="store_true",
+                    help="疑似跟错时自动悬停（默认只警告+降速）")
     ap.add_argument("--pick", type=int, default=-1,
                     help="自动确认时选第几个候选（0=最大）；-1=用默认")
     ap.add_argument("--noise-dots", type=int, default=2,
@@ -180,7 +182,10 @@ def main():
     manual = False
     pause = False
     lost_s = 0.0
-    stall = {"s": 0.0, "ref_d": None, "ref_t": 0.0, "cnt": 0}   # 尺寸停滞检测
+    stall = {"s": 0.0, "ref_d": None, "ref_t": 0.0, "cnt": 0, "d0": None}
+    stall_armed = True
+    approach_t0 = time.time()   # 进入 APPROACH 的时刻
+    warn = ""                  # 屏幕警示文字
     log = []
     writer = None
     if a.record:
@@ -272,9 +277,14 @@ def main():
         elif state == "TRACK":
             # 稳定 0.8 s 后进入 APPROACH
             if now - phase_t0 > 0.8:
+                stall["d0"] = None
+                approach_t0 = now
                 enter("APPROACH", "跟踪稳定，开始接近")
         elif state == "APPROACH":
             # 跟踪：取离上一位置最近的候选
+            if stall["d0"] is None and holder["d"] > 0:
+                stall["d0"] = holder["d"]      # 记录起始尺寸
+                approach_t0 = now
             if holder["u"] is None:
                 # 正常不会走到这里（确认时已初始化）；保险起见取最近的红色块
                 if cands:
@@ -312,22 +322,25 @@ def main():
                       f"ref_d={stall['ref_d'] if stall['ref_d'] is None else round(stall['ref_d'],1)} "
                       f"ncand={len(cands)}")
 
-            # ★ 尺寸增长自检：接近时红点必须变大；不变大 = 跟错目标
-            if not manual and not pause and holder["d"] > 0:
-                if stall["ref_d"] is None:
-                    stall["ref_d"], stall["ref_t"] = holder["d"], now
-                grew = holder["d"] > stall["ref_d"] * 1.05      # 增长 5% 才算
-                if grew:
-                    stall["ref_d"], stall["ref_t"] = holder["d"], now
-                    stall["s"] = 0.0
+            # ★ 尺寸增长自检：按**接近时长 + 相对增长**判定
+            #   物理依据：已经往前飞了 ap_s 秒，红点必须明显变大；
+            #   几乎没变说明锁的不是真目标。
+            #   为什么不用"涨到 1.5 倍才启用"：锁错目标时永远涨不到，
+            #   护栏就永远不启用 —— 等于自废武功。
+            ap_s = now - approach_t0
+            if not manual and not pause and stall["d0"] and ap_s > 8.0:
+                ratio = holder["d"] / max(stall["d0"], 1e-6)
+                if ratio < 1.30:
+                    speed_cap[0] = 0.5
+                    warn = (f"WARN: d_px only x{ratio:.2f} after {ap_s:.0f}s"
+                            f" -- check lock (Esc=re-pick)")
+                    if ap_s > 12.0 and a.guard_stop:
+                        enter("PAUSE",
+                              f"{ap_s:.0f}s 内只涨 x{ratio:.2f}，疑似跟错")
+                        stall["d0"] = None
                 else:
-                    stall["s"] = now - stall["ref_t"]
-                    if stall["s"] > 4.0:
-                        # 只降速，不打断（对应文档"偏离只降速 50%"）
-                        speed_cap[0] = 0.5
-                    if stall["s"] > 8.0:
-                        enter("PAUSE", f"目标 {stall['s']:.1f}s 未变大，疑似跟错")
-                        stall.update({"s": 0.0, "ref_d": None, "ref_t": 0.0})
+                    warn = ""
+                    speed_cap[0] = 1.0
 
         # ── 4. 绘制 ────────────────────────────────────────
         vis = frame.copy()
@@ -353,7 +366,8 @@ def main():
             f"d_px      {dd:6.1f}  (target {D_HANDOFF_PX:.1f})",
             f"dist_est  {est:6.1f} m",
             f"speed     {4.0*speed_cap[0] if state=='APPROACH' and not manual and not pause else 0:.1f} m/s",
-            f"stall     {stall['s']:4.1f} s" + ("  << CHECK" if stall['s'] > 3 else ""),
+            f"stall     {stall['s']:4.1f} s" + ("  << CHECK" if stall['s'] > 3 else "")
+            + "",
             f"candidates {len(cands)}",
         ]
         cv2.rectangle(vis, (0, 54), (330, 54 + 26 * len(info) + 12),
@@ -369,6 +383,10 @@ def main():
 
         if state == "ACQUIRE" and selected is not None:
             text(vis, "PRESS ENTER TO CONFIRM", (12, 160), 0.7, COLORS["cand"], 2)
+        if warn:
+            cv2.rectangle(vis, (0, WIN_H - 64), (WIN_W, WIN_H - 30),
+                          (0, 0, 120), -1)
+            text(vis, warn, (10, WIN_H - 42), 0.6, (60, 220, 255), 2)
 
         cv2.imshow("track-sim", vis)
         if writer:
