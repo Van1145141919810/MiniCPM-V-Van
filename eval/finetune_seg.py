@@ -51,19 +51,24 @@ OUTDIR = ROOT / "eval" / "models"
 LB = ROOT / "eval" / "labels_boxes"
 
 
-def load_pairs(img_dir: Path):
-    """返回 [(图路径, 框列表)]，只用有标注的图。"""
+def load_pairs(img_dir=None):
+    """返回 [(图路径, 框列表)]。
+
+    以标注 JSON 里记录的 image 路径为准 —— 我们的图分散在
+    data/samples 和 D:\\Desktop\\window 两个目录，不能只扫一个。
+    """
     pairs = []
-    for f in sorted(img_dir.iterdir()):
-        if f.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+    for j in sorted(LB.glob("*.json")):
+        try:
+            d = json.loads(j.read_text(encoding="utf-8"))
+        except Exception:
             continue
-        j = LB / f"{f.stem}.json"
-        if not j.exists():
+        p = Path(d.get("image", ""))
+        if not p.exists():
             continue
-        d = json.loads(j.read_text(encoding="utf-8"))
         boxes = d.get("boxes") or []
         if boxes:
-            pairs.append((f, boxes))
+            pairs.append((p, boxes))
     return pairs
 
 
@@ -85,9 +90,14 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--eval-only", action="store_true")
-    ap.add_argument("--out", default=str(OUTDIR / "seg_ours"))
+    ap.add_argument("--loss", choices=["ce", "dice"], default="dice",
+                    help="ce=纯交叉熵（偏保守）；dice=CE+Dice（提升覆盖率）")
+    ap.add_argument("--suffix", default="", help="输出子目录后缀")
+    ap.add_argument("--out", default="")
     a = ap.parse_args()
 
+    if not a.out:
+        a.out = str(OUTDIR / ("seg_ours" + a.suffix))
     img_dir = Path(a.dir)
     pairs = load_pairs(img_dir)
     if not pairs:
@@ -136,12 +146,24 @@ def main():
                 mask = boxes_to_mask(img.shape, boxes)
                 gt = torch.from_numpy(mask).long().to(dev)
                 out = model(**inp)
-                logits = F.interpolate(out.logits, size=gt.shape[-2:],
-                                       mode="bilinear", align_corners=False)
-                # 只把"窗"类当正类，其余合并为背景
-                tgt = torch.where(gt == 1, torch.full_like(gt, wid),
-                                  torch.full_like(gt, 0))
-                loss = F.cross_entropy(logits, tgt)
+                # ★ 不要把 logits 上采样到 4096×3072（CPU 上极慢）；
+                #   反过来把标注缩到模型输出尺度，等价且快几十倍。
+                logits = out.logits                       # [1, C, h, w]
+                tgt_full = torch.where(gt == 1, torch.full_like(gt, wid),
+                                       torch.full_like(gt, 0))
+                tgt = F.interpolate(tgt_full[None, None].float(),
+                                    size=logits.shape[-2:],
+                                    mode="nearest")[:, 0].long()
+                ce = F.cross_entropy(logits, tgt)
+                if a.loss == "dice":
+                    # ★ Dice 直接优化重叠度，能治"只预测最有把握那一小块"的毛病
+                    prob = torch.softmax(logits, 1)[:, wid]
+                    tgtw = (tgt == wid).float()
+                    num = 2 * (prob * tgtw).sum()
+                    den = prob.sum() + tgtw.sum() + 1e-6
+                    loss = ce + (1 - num / den)
+                else:
+                    loss = ce
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
@@ -169,7 +191,7 @@ def main():
         with torch.no_grad():
             out = model(**proc(images=pil, return_tensors="pt"))
         logits = F.interpolate(out.logits, size=img.shape[:2],
-                               mode="bilinear", align_corners=False)
+                               mode="nearest")
         pred = (logits.argmax(1)[0].numpy() == wid).astype(np.uint8)
         gt = boxes_to_mask(img.shape, boxes)
         inter = int((pred & gt).sum())
