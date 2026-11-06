@@ -138,6 +138,8 @@ def main():
     ap.add_argument("--duration", type=float, default=0)
     ap.add_argument("--occlude-at", type=float, default=-1)
     ap.add_argument("--noise-dots", type=int, default=2)
+    ap.add_argument("--close-dot", type=float, default=0,
+                    help="在目标旁边 N 像素处再放一个同样大小的红点")
     ap.add_argument("--debug", action="store_true")
     a = ap.parse_args()
 
@@ -244,6 +246,8 @@ def main():
                           (58, 62, 58), -1)
         for (nx, ny) in noise:
             draw_dot_subpixel(frame, nx, ny, 3.2, (40, 45, 175))
+        if a.close_dot > 0 and not occluded:
+            draw_dot_subpixel(frame, tx + a.close_dot, ty, d_px)
         if occluded:
             text(frame, "OCCLUDED", (12, WIN_H - 70), 0.8, (60, 200, 255), 2)
 
@@ -303,7 +307,10 @@ def main():
                 warn = ("AMBIGUOUS: two look alike -- T=confirm Esc=re-pick"
                         if is_amb else "")
                 if state == "RECAPTURE":
-                    enter("APPROACH", f"重捕获成功 score={s:.2f}")
+                    enter("APPROACH",
+                          f"重捕获成功 score={s:.2f}"
+                          + (f"  ★歧义 best={s:.2f} second={second:.2f}"
+                             if is_amb else ""))
             else:
                 track["lost"] = (now - track["last_seen"]
                                  if track["last_seen"] else 0.0)
