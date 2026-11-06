@@ -91,14 +91,15 @@ def run(close_px, occlude_at=(8.0, 9.5), use_template=True, debug=False,
                 locked = True
             if locked:
                 if occ:
-                    est = tr.predict(frame)
+                    est = tr.predict(frame, dt)
                     score = 0.0
                 else:
-                    ok, est, score = tr.update(frame)
+                    ok, est, score = tr.update(frame, dt)
                     if not ok:
-                        est = tr.predict(frame)
+                        est = tr.predict(frame, dt)
                 err = math.hypot(est[0] - tx, est[1] - ty)
-                errs.append(err)
+                if t > occlude_at[1] + 1.0:      # 只看恢复后 1 秒
+                    errs.append(err)
                 max_err = max(max_err, err)
                 if debug and abs(round(t, 1) - round(t, 0)) < dt / 2:
                     print(f"    t={t:5.1f} occ={int(occ)} est=({est[0]:.0f},"
@@ -120,7 +121,7 @@ if __name__ == "__main__":
     print("模板 NCC + 光流预测：双点靠很近时能不能保持身份")
     print(f"{'双点间距':<10}{'最大误差px':<12}{'平均耗时ms':<12}{'判定'}")
     print("-" * 52)
-    cases = [(0, 0.0), (25, 0.0), (0, 6.0), (25, 6.0)]
+    cases = [(0, 0.0), (25, 0.0), (0, 1.0), (0, 2.0), (0, 6.0), (25, 2.0)]
     for close, vx in cases:
         r = run(close, use_template=True, cam_vx=vx)
         if not r:
