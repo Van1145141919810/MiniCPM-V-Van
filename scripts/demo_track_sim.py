@@ -212,6 +212,23 @@ def main():
 
     cv2.setMouseCallback("track-sim", on_mouse)
 
+    def do_confirm():
+        """确认目标：把**用户选中的那个候选**注入 holder。
+
+        之前的 bug：按回车只切状态，holder 没赋值，
+        于是 APPROACH 首帧按"离真值最近"重新初始化 → 无视用户选择。
+        """
+        nonlocal selected
+        if selected is None or selected >= len(cands):
+            return False
+        c0 = cands[selected]
+        holder["u"], holder["v"], holder["d"] = c0["cx"], c0["cy"], c0["d"]
+        holder["hist"] = [(c0["cx"], c0["cy"], c0["d"])]
+        stall["ref_d"], stall["ref_t"], stall["s"] = None, 0.0, 0.0
+        print(f"  确认候选 #{selected+1}  d={c0['d']:.1f}px  "
+              f"位置=({c0['cx']:.0f},{c0['cy']:.0f})")
+        return True
+
     while True:
         now = time.time()
         if a.duration and (now - t0) > a.duration:
@@ -242,13 +259,14 @@ def main():
 
         # ── 3. 状态机 ──────────────────────────────────────
         if state == "ACQUIRE":
-            if a.auto and el > 1.5 and cands:
+            if (a.auto or a.pick >= 0) and el > 1.5 and cands and selected is None:
                 selected = a.pick if 0 <= a.pick < len(cands) else 0
-                # 锁哪个就把 holder 初始化到它，模拟"锁错目标"
-                c0 = cands[selected]
-                holder["u"], holder["v"], holder["d"] = c0["cx"], c0["cy"], c0["d"]
-                confirmed = True
-                enter("TRACK", "自动确认（--auto）")
+                print(f"  [自动点击] 候选 #{selected+1}")
+            if (a.auto or a.pick >= 0) and el > 2.6 and cands and selected is not None \
+                    and not confirmed:
+                if do_confirm():
+                    confirmed = True
+                    enter("TRACK", "自动确认")
             elif selected is not None and cands:
                 pass          # 等人按回车
         elif state == "TRACK":
@@ -258,10 +276,10 @@ def main():
         elif state == "APPROACH":
             # 跟踪：取离上一位置最近的候选
             if holder["u"] is None:
-                for c in cands:
-                    if abs(c["cx"] - tx) < 40 and abs(c["cy"] - ty) < 40:
-                        holder["u"], holder["v"], holder["d"] = c["cx"], c["cy"], c["d"]
-                        break
+                # 正常不会走到这里（确认时已初始化）；保险起见取最近的红色块
+                if cands:
+                    c0 = cands[0]
+                    holder["u"], holder["v"], holder["d"] = c0["cx"], c0["cy"], c0["d"]
             else:
                 best, bd = None, 1e9
                 for c in cands:
@@ -360,9 +378,10 @@ def main():
         k = cv2.waitKey(30) & 0xFF
         if k in (ord("x"), 27):
             break
-        elif k in (13, 10) and state == "ACQUIRE" and selected is not None:
-            confirmed = True
-            enter("TRACK", "人工确认")
+        elif k in (13, 10) and state in ("ACQUIRE", "PAUSE") and selected is not None:
+            if do_confirm():
+                confirmed = True
+                enter("TRACK", "人工确认")
         elif k in (ord("w"), ord("a"), ord("s"), ord("d")):
             if state in ("APPROACH", "TRACK"):
                 manual = True
