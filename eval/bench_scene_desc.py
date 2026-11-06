@@ -63,9 +63,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=6)
     ap.add_argument("--w", type=int, default=1600, help="送进模型前缩到的宽度")
+    ap.add_argument("--dir", default=str(ROOT / "data" / "samples"))
+    ap.add_argument("--pattern", default="*.jpg")
+    ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
-    files = sorted((ROOT / "data" / "samples").glob("win0*.jpg"))[:a.n]
+    files = sorted(Path(a.dir).glob(a.pattern))[:a.n]
     if not files:
         raise SystemExit("没找到立面图")
 
@@ -89,7 +92,8 @@ def main():
                     "latency_s": round(dt, 1), "prompt_tokens": pt,
                     "gen_tokens": gt, "answer": ans})
 
-    f = ROOT / "eval" / "results" / f"scene_desc_{datetime.now():%Y%m%d_%H%M%S}.json"
+    tag = ("_" + a.tag) if a.tag else ""
+    f = ROOT / "eval" / "results" / f"scene_desc_{datetime.now():%Y%m%d_%H%M%S}{tag}.json"
     f.write_text(json.dumps({"model": MODEL, "prompt": PROMPT, "records": out},
                             ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n明细 {f}")
