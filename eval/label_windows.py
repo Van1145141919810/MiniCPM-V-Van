@@ -109,25 +109,31 @@ def main():
 
         state = {"drag": None, "cur": None, "done": False, "redraw": True}
 
+        # ★ 坐标系：内部一律用**原图坐标**保存；屏幕坐标只在显示/鼠标事件里出现。
+        #   以前混用导致两个 bug：画完框跑到左上角（被多乘了一次 s）、右键删不掉
+        #   （拿屏幕坐标去比原图坐标）。
         def on_mouse(e, x, y, flags, param):
+            # 屏幕 → 原图
+            ix, iy = x / s, y / s
+
             if e == cv2.EVENT_LBUTTONDOWN:
-                state["drag"] = (x, y)
-                state["cur"] = (x, y)
+                state["drag"] = (ix, iy)          # 存原图坐标
+                state["cur"] = (x, y)             # 画的时候用屏幕坐标
             elif e == cv2.EVENT_MOUSEMOVE and state["drag"]:
                 state["cur"] = (x, y)
                 state["redraw"] = True
             elif e == cv2.EVENT_LBUTTONUP and state["drag"]:
-                x0, y0 = state["drag"]
-                if abs(x - x0) > 8 and abs(y - y0) > 8:
-                    boxes.append((min(x0, x), min(y0, y),
-                                  abs(x - x0), abs(y - y0)))
+                x0, y0 = state["drag"]            # 原图坐标
+                if abs(ix - x0) * s > 6 and abs(iy - y0) * s > 6:
+                    boxes.append((min(x0, ix), min(y0, iy),
+                                  abs(ix - x0), abs(iy - y0)))
                 state["drag"] = state["cur"] = None
                 state["redraw"] = True
             elif e == cv2.EVENT_RBUTTONDOWN:
                 best, bd = None, 1e9
                 for i, (bx, by, bw, bh) in enumerate(boxes):
-                    if bx <= x <= bx + bw and by <= y <= by + bh:
-                        d2 = abs(x - bx - bw / 2) + abs(y - by - bh / 2)
+                    if bx <= ix <= bx + bw and by <= iy <= by + bh:
+                        d2 = abs(ix - bx - bw / 2) + abs(iy - by - bh / 2)
                         if d2 < bd:
                             best, bd = i, d2
                 if best is not None:
@@ -153,7 +159,8 @@ def main():
                     cv2.putText(view, str(i + 1), (sx + 3, sy + 16),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 0), 1)
                 if state["drag"] and state["cur"]:
-                    cv2.rectangle(view, state["drag"], state["cur"],
+                    dx, dy = state["drag"]
+                    cv2.rectangle(view, (int(dx * s), int(dy * s)), state["cur"],
                                   (0, 255, 255), 1)
                 bar = f"[{idx+1}/{len(files)}] {src.name}   框 {len(boxes)}"
                 if preds:
