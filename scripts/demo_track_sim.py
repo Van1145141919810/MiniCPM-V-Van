@@ -44,14 +44,68 @@ sys.path.insert(0, str(ROOT / "src"))
 from mcpv.cv import imread_unicode                         # noqa: E402
 from mcpv.tracker_core import TemplateTracker              # noqa: E402
 
-F1920 = 1566.1
-REAL_M = 0.20
-D_START, D_END = 50.0, 10.0
-APPROACH_S = 13.0
-WIN_W, WIN_H = 960, 540
-D_HANDOFF_1920 = 30.0
-JPEG_Q = 85
+# ═══════════════════════════════════════════════════════════════════
+#  可调参数（全部集中在这里，改这一块就够）
+# ═══════════════════════════════════════════════════════════════════
 
+# ── ① 相机与目标 ───────────────────────────────────────────────────
+F_PX_1920 = 1566.1      # 焦距（像素）@1920 宽。换分辨率时自动等比换算
+WIN_W, WIN_H = 960, 540  # 演示窗口尺寸（= 处理分辨率）
+
+# ★ 红圆实际直径（米）。这是**唯一需要按实物改的参数**！
+#     A4 纸最大能印 20 cm → 用 0.20
+#     A3 纸可印 26 cm     → 改成 0.26
+#   改这个值后，下面所有像素阈值会自动跟着换算，不用手动改。
+MARKER_REAL_M = 0.20
+
+# ── ② 交接与安全距离（用"米"定义，自动换算成像素）──────────────────
+HANDOFF_DIST_M   = 6.5   # 到这个距离就停住、交接给破窗模块
+                         #   6.5 m 比 10 m 更近，更利于破窗；
+                         #   冲过头（5~6 m）也没关系，不回退
+HARD_FLOOR_DIST_M = 3.0  # ★ 硬底线：小于这个距离强制刹车+轻退
+                         #   这一条优先级最高，唯一目的是别撞墙
+
+# ── ③ 速度与刹车 ───────────────────────────────────────────────────
+V_MAX_MS   = 4.0        # 接近段最大速度（m/s）
+V_MIN_MS   = 1.5        # 末端最小速度（m/s），太慢演示不够流畅
+A_DEC_MS2  = 2.0        # 减速度（m/s²）—— 用于刹车预测
+                        #   真机上应按实测校准，或用帧间 d_px 变化率在线估计
+
+# ── ④ 跟踪器（模板 NCC + 背景光流）───────────────────────────────
+TRK_MIN_SCORE = 0.35    # 模板匹配分低于此 → 判"丢了"
+                        #   偏低更不容易中断（人能接管兜底）
+TRK_MIN_RED   = 0.15    # 匹配中心红色占比下限 → 防止匹配到背景
+TRK_CTX_SCALE = 1.6     # 模板包含的上下文倍数（>1 才能靠背景区分同类目标）
+TRK_PAD_BASE  = 40      # 搜索窗基础外扩（像素）
+TRK_PAD_GROW  = 20.0    # 每丢失 1 秒额外扩大（像素）
+
+# ── ⑤ 丢失后的处理 ────────────────────────────────────────────────
+LOSE_SLOW1_S = 1.0      # 丢失超过 1 s → 减速到 50%
+LOSE_SLOW2_S = 3.0      # 丢失超过 3 s → 减速到 20%
+LOSE_PAUSE_S = 20.0     # 丢失超过 20 s → 悬停等人（放很宽，人能接管）
+
+# ── ⑥ 演示场景（只影响模拟，不影响真机）───────────────────────────
+SIM_START_M   = 50.0    # 模拟起飞距离
+SIM_END_M     = 6.5     # 模拟最终距离
+SIM_APPROACH_S = 13.0   # 模拟接近耗时
+JPEG_Q = 85             # 模拟 vstream 的 JPEG 压缩质量
+
+# ═══════════════════════════════════════════════════════════════════
+#  派生量（不要手改，改上面的参数即可）
+# ═══════════════════════════════════════════════════════════════════
+F = F_PX_1920 * WIN_W / 1920.0                    # 当前分辨率下的焦距
+K = WIN_W / 1920.0                                # 分辨率缩放比
+
+def dpix_at(dist_m):
+    """距离(米) → 红圆在画面里的像素直径。"""
+    return F * MARKER_REAL_M / max(dist_m, 0.1)
+
+D_HANDOFF_PX = dpix_at(HANDOFF_DIST_M)            # 交接阈值（像素）
+D_FLOOR_PX   = dpix_at(HARD_FLOOR_DIST_M)         # 硬底线（像素）
+D_START, D_END = SIM_START_M, SIM_END_M
+APPROACH_S = SIM_APPROACH_S
+
+# 关联/搜索（v2 检测+关联用；模板跟踪启用后仅作兜底）
 SEARCH_R = [(0.3, 20), (1.0, 80), (3.0, 150), (5.0, 300)]
 W_POS, W_SIZE = 0.6, 0.4
 SCORE_MIN = 0.50
@@ -141,8 +195,16 @@ def main():
     ap.add_argument("--noise-dots", type=int, default=2)
     ap.add_argument("--close-dot", type=float, default=0,
                     help="在目标旁边 N 像素处再放一个同样大小的红点")
+    ap.add_argument("--marker-cm", type=float, default=0,
+                    help="红圆实际直径(cm)，覆盖 MARKER_REAL_M；20=A4, 26=A3")
     ap.add_argument("--debug", action="store_true")
     a = ap.parse_args()
+
+    global MARKER_REAL_M, D_HANDOFF_PX, D_FLOOR_PX
+    if a.marker_cm > 0:
+        MARKER_REAL_M = a.marker_cm / 100.0
+        D_HANDOFF_PX = dpix_at(HANDOFF_DIST_M)
+        D_FLOOR_PX = dpix_at(HARD_FLOOR_DIST_M)
 
     base = imread_unicode(ROOT / "data" / "samples" / "win05.jpg")
     if base is None:
@@ -150,11 +212,10 @@ def main():
     base = cv2.resize(base, (WIN_W, WIN_H), interpolation=cv2.INTER_AREA)
     base = (base.astype(np.float32) * 0.80).clip(0, 255).astype(np.uint8)
 
-    f = F1920 * WIN_W / 1920.0
-    k = WIN_W / 1920.0
-    D_HANDOFF = D_HANDOFF_1920 * k
-    print(f"窗口 {WIN_W}x{WIN_H}  等效焦距 {f:.0f}  "
-          f"交接阈值 {D_HANDOFF:.1f}px（=1920 宽 {D_HANDOFF_1920:.0f}px）")
+    print(f"窗口 {WIN_W}x{WIN_H}  等效焦距 {F:.0f}  "
+          f"红圆 {MARKER_REAL_M*100:.0f} cm")
+    print(f"  交接点 {HANDOFF_DIST_M:.1f} m → d_px {D_HANDOFF_PX:.1f}   "
+          f"硬底线 {HARD_FLOOR_DIST_M:.1f} m → d_px {D_FLOOR_PX:.1f}")
 
     noise = [(int(WIN_W * 0.15), int(WIN_H * 0.80)),
              (int(WIN_W * 0.86), int(WIN_H * 0.18)),
@@ -176,7 +237,11 @@ def main():
              "pu": None, "pv": None, "score": 0.0, "ambig": 0.0}
     cands = []
     last_cands = []
-    trk = TemplateTracker()      # 模板+光流跟踪器
+    trk = TemplateTracker(ctx_scale=TRK_CTX_SCALE,
+                      base_pad=TRK_PAD_BASE,
+                      pad_grow=TRK_PAD_GROW)
+    trk.MIN_SCORE = TRK_MIN_SCORE
+    trk.MIN_RED_RATIO = TRK_MIN_RED
     frame_now = [None]           # 当前帧（do_confirm 要用）
 
     writer = None
@@ -238,7 +303,7 @@ def main():
         if state in ("APPROACH", "RECAPTURE") and not manual and not pause:
             prog[0] = min(1.0, prog[0] + dt * speed / APPROACH_S)
         dist = D_START - (D_START - D_END) * prog[0]
-        d_px = f * REAL_M / dist
+        d_px = F * MARKER_REAL_M / dist
 
         frame = base.copy()
         tx = int(WIN_W * 0.62 + 16 * math.sin(el * 1.1))
@@ -308,8 +373,8 @@ def main():
                     if track["lost"] > 20.0:
                         enter("PAUSE", f"丢失 {track['lost']:.1f}s 仍找不到")
 
-            if state == "APPROACH" and track["d"] >= D_HANDOFF:
-                enter("HANDOFF", f"d_px={track['d']:.1f} >= {D_HANDOFF:.1f}")
+            if state == "APPROACH" and track["d"] >= D_HANDOFF_PX:
+                enter("HANDOFF", f"d_px={track['d']:.1f} >= {D_HANDOFF_PX:.1f}")
 
         # ── 绘制 ──────────────────────────────────────
         vis = frame.copy()
@@ -329,8 +394,8 @@ def main():
         text(vis, f"STATE: {state}", (12, 31), 0.9, scol, 2)
 
         rows = [
-            f"d_px   {track['d']:5.1f}  (handoff {D_HANDOFF:.1f})",
-            f"dist   {(f*REAL_M/track['d'] if track['d']>0 else 0):5.1f} m",
+            f"d_px   {track['d']:5.1f}  (handoff {D_HANDOFF_PX:.1f})",
+            f"dist   {(F*MARKER_REAL_M/track['d'] if track['d']>0 else 0):5.1f} m",
             f"speed  {(4.0*speed if state in ('APPROACH','RECAPTURE') and not manual and not pause else 0):.1f} m/s",
             f"lost   {track['lost']:4.1f} s   R={search_radius(track['lost'])} px",
             f"score  {track['score']:.2f}   lost {track['lost']:.1f}s",
