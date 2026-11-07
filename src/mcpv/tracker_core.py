@@ -196,7 +196,9 @@ class TemplateTracker:
             #   50 m 时红点只有 ~12 像素，若按模板尺寸取样，
             #   红色占比永远达不到阈值 → 会被全部拒绝（实测立刻判丢失）。
             dd = d_est if (d_est and d_est > 2) else (self.half * 1.6)
-            h2 = max(2, int(round(dd * 0.75)))
+            # 取样窗口至少 5px 半径：4px 的小点配 7x7 窗口时，
+            # 匹配稍偏 2~3 px 就采不到红色，会误判为丢失（实测踩过）。
+            h2 = max(5, int(round(dd * 1.0)))
             x0c, y0c = max(0, cx - h2), max(0, cy - h2)
             x1c = min(frame.shape[1], cx + h2)
             y1c = min(frame.shape[0], cy + h2)
@@ -212,6 +214,9 @@ class TemplateTracker:
                 red_ok = nred >= max(2.0, self.MIN_RED_RATIO * expect)
 
         ok = score >= self.MIN_SCORE and red_ok
+        self.dbg = {'score': score, 'red_ok': red_ok,
+                    'nred': float(nred), 'expect': float(expect),
+                    'cen': cen}
         if ok:
             self.centre = (float(cen[0]), float(cen[1]))
             self.lost_s = 0.0

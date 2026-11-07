@@ -84,7 +84,12 @@ LOSE_SLOW1_S = 1.0      # 丢失超过 1 s → 减速到 50%
 LOSE_SLOW2_S = 3.0      # 丢失超过 3 s → 减速到 20%
 LOSE_PAUSE_S = 20.0     # 丢失超过 20 s → 悬停等人（放很宽，人能接管）
 
-# ── ⑥ 演示场景（只影响模拟，不影响真机）───────────────────────────
+# ── ⑥ VLM 语义指认（起飞悬停时调一次，之后不再调用）──────────────
+USE_VLM_HINT = True     # 是否启用 VLM 指认 + 候选排序
+VLM_NOISE_PX = 55       # 模拟 VLM 粗框的定位噪声（实测误差 86~119 px）
+VLM_DESC = "窗户上的红色圆点"   # VLM 会返回的描述（真机是模型原文）
+
+# ── ⑦ 演示场景（只影响模拟，不影响真机）───────────────────────────
 SIM_START_M   = 50.0    # 模拟起飞距离
 SIM_END_M     = 6.5     # 模拟最终距离
 SIM_APPROACH_S = 13.0   # 模拟接近耗时
@@ -185,6 +190,27 @@ def score_cand(c, pu, pv, d_old, radius):
     return W_POS * s_pos + W_SIZE * s_size
 
 
+def rank_by_vlm_hint(cands, hint_cx, hint_cy):
+    """按 VLM 粗框的距离给候选排序（只排序，不定位）。
+
+    VLM 的框误差约 86~119 px，所以只看"离它多近"，
+    不能拿它的坐标当结果。
+    """
+    if not cands:
+        return []
+    dmax = max(1e-6, max(math.hypot(c["cx"] - hint_cx, c["cy"] - hint_cy)
+                        for c in cands))
+    scored = []
+    for c in cands:
+        d = math.hypot(c["cx"] - hint_cx, c["cy"] - hint_cy)
+        s_pos = 1.0 - d / dmax                      # 越近越高
+        # 尺寸项权重很小：红点 8px、红砖 ~40px，靠尺寸分不出来，主要靠位置
+        s_size = min(1.0, c["d"] / 30.0)
+        scored.append((0.85 * s_pos + 0.15 * s_size, c))
+    scored.sort(key=lambda x: -x[0])
+    return scored
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--auto", action="store_true")
@@ -195,6 +221,9 @@ def main():
     ap.add_argument("--noise-dots", type=int, default=2)
     ap.add_argument("--close-dot", type=float, default=0,
                     help="在目标旁边 N 像素处再放一个同样大小的红点")
+    ap.add_argument("--brick", action="store_true",
+                    help="墙上画一块大红砖（测试候选排序是否必要）")
+    ap.add_argument("--no-vlm", action="store_true", help="关闭 VLM 指认")
     ap.add_argument("--marker-cm", type=float, default=0,
                     help="红圆实际直径(cm)，覆盖 MARKER_REAL_M；20=A4, 26=A3")
     ap.add_argument("--debug", action="store_true")
@@ -237,6 +266,12 @@ def main():
              "pu": None, "pv": None, "score": 0.0, "ambig": 0.0}
     cands = []
     last_cands = []
+    tx_now = [0]
+    ty_now = [0]
+    sel_ref = [None]       # 保存选中的候选本身（不是下标）
+    vlm_hint = [None]      # (cx, cy) 模拟的 VLM 粗框中心
+    vlm_done = [False]
+    ranked = []            # 排序后的候选
     trk = TemplateTracker(ctx_scale=TRK_CTX_SCALE,
                       base_pad=TRK_PAD_BASE,
                       pad_grow=TRK_PAD_GROW)
@@ -260,17 +295,30 @@ def main():
 
     def do_confirm():
         nonlocal selected
-        if selected is None or selected >= len(cands):
+        c0 = sel_ref[0]
+        if c0 is None:
             return False
-        c0 = cands[selected]
         track.update({"u": c0["cx"], "v": c0["cy"], "d": c0["d"],
                       "hist": [(c0["cx"], c0["cy"], c0["d"])],
                       "vel": (0.0, 0.0), "last_seen": time.time(),
                       "lost": 0.0, "pu": c0["cx"], "pv": c0["cy"],
                       "score": 1.0, "ambig": 0.0})
-        trk.init(frame_now[0], (c0["cx"], c0["cy"]),
+        # ★ 确认时在**当前帧**重新对齐：选中到确认隔了 ~1 秒，
+        #   目标已经移动 8~10 px，直接用手选时的坐标会让模板中心偏离红点，
+        #   之后红色校验每次都采不到红（实测 nred=0）而误判丢失。
+        cx_, cy_ = c0["cx"], c0["cy"]
+        if cands:
+            near = min(cands, key=lambda q: math.hypot(q["cx"] - cx_,
+                                                       q["cy"] - cy_))
+            if math.hypot(near["cx"] - cx_, near["cy"] - cy_) < 30:
+                cx_, cy_ = near["cx"], near["cy"]
+                c0 = near
+        trk.init(frame_now[0], (cx_, cy_),
                  half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
-        print(f"  确认候选 #{selected+1}  d={c0['d']:.1f}px  跟踪器已初始化")
+        dx_ = c0["cx"] - tx_now[0]
+        dy_ = c0["cy"] - ty_now[0]
+        print(f"  确认 d={c0['d']:.1f}px 位置=({c0['cx']:.0f},{c0['cy']:.0f}) "
+              f"真值=({tx_now[0]},{ty_now[0]}) 偏差={math.hypot(dx_, dy_):.0f}px")
         return True
 
     def on_mouse(e, x, y, flags, param):
@@ -279,8 +327,10 @@ def main():
             for i, c in enumerate(last_cands):
                 bx, by, bw, bh = c["box"]
                 if bx - 8 <= x <= bx + bw + 8 and by - 8 <= y <= by + bh + 8:
+                    sel_ref[0] = c
                     selected = i
-                    print(f"  选中候选 #{i+1}  d={c['d']:.1f}px")
+                    print(f"  选中 d={c['d']:.1f}px "
+                          f"位置=({c['cx']:.0f},{c['cy']:.0f})")
 
     print("模拟开始（X 退出，O 模拟遮挡）")
     cv2.namedWindow("track-sim", cv2.WINDOW_AUTOSIZE)
@@ -308,6 +358,7 @@ def main():
         frame = base.copy()
         tx = int(WIN_W * 0.62 + 16 * math.sin(el * 1.1))
         ty = int(WIN_H * 0.40 + 9 * math.cos(el * 1.7))
+        tx_now[0], ty_now[0] = tx, ty
         occluded = now < occl_until
         if not occluded:
             draw_dot_subpixel(frame, tx, ty, d_px)
@@ -316,6 +367,11 @@ def main():
                           (58, 62, 58), -1)
         for (nx, ny) in noise:
             draw_dot_subpixel(frame, nx, ny, 3.2, (40, 45, 175))
+        if a.brick:
+            # 墙上一块红色砖/招牌：比红点大得多，纯按尺寸排序会选错
+            cv2.rectangle(frame, (int(WIN_W * 0.20), int(WIN_H * 0.52)),
+                          (int(WIN_W * 0.20) + 46, int(WIN_H * 0.52) + 22),
+                          (40, 45, 165), -1)
         if a.close_dot > 0 and not occluded:
             draw_dot_subpixel(frame, tx + a.close_dot, ty, d_px)
         if occluded:
@@ -327,9 +383,36 @@ def main():
 
         # ── 状态机 ────────────────────────────────────
         if state == "ACQUIRE":
-            if (a.auto or a.pick >= 0) and el > 1.5 and cands and selected is None:
-                selected = a.pick if 0 <= a.pick < len(cands) else 0
-            if (a.auto or a.pick >= 0) and el > 2.4 and selected is not None \
+            # VLM 指认：悬停稳定后调一次（这里用"真值+噪声"模拟）
+            if (USE_VLM_HINT and not a.no_vlm and not vlm_done[0]
+                    and el > 1.2 and cands):
+                nz = np.random.normal(0, VLM_NOISE_PX, 2)
+                vlm_hint[0] = (tx + float(nz[0]), ty + float(nz[1]))
+                vlm_done[0] = True
+                print(f"  [VLM 一次调用] 描述=\"{VLM_DESC}\"  "
+                      f"粗框中心=({vlm_hint[0][0]:.0f},{vlm_hint[0][1]:.0f})"
+                      f"  真值=({tx},{ty})")
+
+            if vlm_hint[0] is not None:
+                ranked = rank_by_vlm_hint(cands, *vlm_hint[0])
+            else:
+                ranked = [(0.0, c) for c in cands]
+
+            if (a.auto or a.pick >= 0) and el > 1.5 and ranked and selected is None:
+                # 有 VLM 提示时选排序第 1；否则按尺寸选最大
+                if a.pick >= 0 and a.pick < len(ranked):
+                    selected = a.pick
+                else:
+                    selected = 0
+                # selected 是"排序后"的下标，换算回 cands 下标
+                if vlm_hint[0] is not None and ranked:
+                    sel_ref[0] = ranked[selected][1]
+                elif selected < len(cands):
+                    sel_ref[0] = cands[selected]
+                else:
+                    sel_ref[0] = cands[0]
+                selected = 0
+            if (a.auto or a.pick >= 0) and el > 2.4 and sel_ref[0] is not None \
                     and not confirmed:
                 if do_confirm():
                     confirmed = True
@@ -361,6 +444,13 @@ def main():
                     if state == "RECAPTURE":
                         enter("APPROACH", f"重捕获成功 score={score:.2f}")
                 else:
+                    if a.debug:
+                        d_ = getattr(trk, "dbg", {})
+                        print(f"    [dbg] score={d_.get('score',0):.2f} "
+                              f"red_ok={d_.get('red_ok')} "
+                              f"nred={d_.get('nred',0):.0f} "
+                              f"expect={d_.get('expect',0):.1f} "
+                              f"cen={d_.get('cen')}")
                     cen = trk.predict(frame_now[0], dt)
                     track["u"], track["v"] = cen
                     track["lost"] = trk.lost_s
@@ -378,9 +468,23 @@ def main():
 
         # ── 绘制 ──────────────────────────────────────
         vis = frame.copy()
-        for i, c in enumerate(cands[:6]):
-            col = (80, 240, 90) if selected == i else (60, 220, 255)
+        # 候选按"排序后"的顺序编号显示
+        show = [c for _, c in ranked][:6] if ranked else cands[:6]
+        for k, c in enumerate(show):
+            is_sel = (selected is not None and k < len(cands)
+                      and cands[selected] is c)
+            col = (80, 240, 90) if is_sel else (
+                (60, 220, 255) if k == 0 else (150, 170, 190))
             draw_corners(vis, c["box"], col)
+            tag = f"{k+1}" + ("*" if k == 0 and vlm_hint[0] else "")
+            text(vis, tag, (c["box"][0] - 2, c["box"][1] - 8), 0.55, col, 2)
+
+        # VLM 粗框（虚线感：画四角，颜色偏紫）
+        if vlm_hint[0] is not None:
+            hx, hy = int(vlm_hint[0][0]), int(vlm_hint[0][1])
+            cv2.circle(vis, (hx, hy), 70, (200, 130, 60), 1)
+            text(vis, f"VLM: {VLM_DESC}", (12, WIN_H - 96), 0.62,
+                 (200, 180, 120), 2)
 
         if state == "RECAPTURE" and track["pu"] is not None:
             cv2.circle(vis, (int(track["pu"]), int(track["pv"])),
@@ -399,7 +503,8 @@ def main():
             f"speed  {(4.0*speed if state in ('APPROACH','RECAPTURE') and not manual and not pause else 0):.1f} m/s",
             f"lost   {track['lost']:4.1f} s   R={search_radius(track['lost'])} px",
             f"score  {track['score']:.2f}   lost {track['lost']:.1f}s",
-            f"cand   {len(cands)}",
+            f"cand   {len(cands)}   " +
+            ("VLM 已指认" if vlm_hint[0] else "VLM 未用"),
         ]
         cv2.rectangle(vis, (0, 50), (370, 50 + 24 * len(rows) + 10),
                       (28, 28, 28), -1)
@@ -423,7 +528,7 @@ def main():
         kb = cv2.waitKey(28) & 0xFF
         if kb in (ord("x"), 27):
             break
-        elif kb in (13, 10) and state in ("ACQUIRE", "PAUSE") and selected is not None:
+        elif kb in (13, 10) and state in ("ACQUIRE", "PAUSE") and sel_ref[0] is not None:
             if do_confirm():
                 confirmed = True
                 enter("TRACK", "人工确认")
