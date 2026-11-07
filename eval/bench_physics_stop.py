@@ -30,7 +30,9 @@ F1920, W_IMG = 1566.1, 960
 F = F1920 * W_IMG / 1920.0
 REAL = 0.20
 D_HANDOFF_1920 = 30.0
+D_AIM_M = 6.5        # 实际瞄准的交接距离（用户：更近更好）
 D_HANDOFF = D_HANDOFF_1920 * W_IMG / 1920.0
+D_AIM_PX = F * REAL / D_AIM_M          # 6.5 m 对应的像素直径
 DT = 1.0 / 10.4
 V_MAX = 4.0
 A_DEC = 2.0
@@ -56,7 +58,7 @@ def run(policy="P1", v_max=V_MAX, a_dec=A_DEC, verbose=False,
         if stopped_at is not None:
             if v < 0.05:
                 # 已经停住：若冲过头太多，考虑后退
-                if backoff and d > D_HANDOFF * 2.0 and policy == "P2":
+                if backoff and d > D_AIM_PX * 2.0 and policy == "P2":
                     if backed < 4.0:
                         v_t = -V_MIN          # 轻微后退
                     else:
@@ -71,12 +73,12 @@ def run(policy="P1", v_max=V_MAX, a_dec=A_DEC, verbose=False,
             d_pred = dpix(D_pred) if D_pred > 1 else 1e9
 
             if policy == "P0":
-                v_t = 0.0 if d >= D_HANDOFF else v_max
-                if d >= D_HANDOFF:
+                v_t = 0.0 if d >= D_AIM_PX else v_max
+                if d >= D_AIM_PX:
                     stopped_at = (D, d)
             else:
                 # 预测"现在全力减速会停在哪"：一旦停住时 d_px 会超阈值，就减速
-                limit = D_HANDOFF * (1.02 if policy == "P2" else 1.0)
+                limit = D_AIM_PX * (1.02 if policy == "P2" else 1.0)
                 if d_pred >= limit:
                     v_t = 0.0
                     stopped_at = (D, d_pred)
@@ -104,7 +106,7 @@ def run(policy="P1", v_max=V_MAX, a_dec=A_DEC, verbose=False,
 
 
 if __name__ == "__main__":
-    print(f"目标 d_px={D_HANDOFF:.1f}（{F*REAL/D_HANDOFF:.1f} m）  "
+    print(f"瞄准 d_px={D_AIM_PX:.1f}（{D_AIM_M:.1f} m）  "
           f"v_max={V_MAX}  减速 {A_DEC} m/s²  帧率 10.4")
     print(f"{'策略':<26}{'最终距离':<11}{'最终d_px':<11}{'冲过':<9}{'耗时'}")
     print("-" * 70)
@@ -112,7 +114,7 @@ if __name__ == "__main__":
                     ("P1 提前刹车", dict(policy="P1")),
                     ("P2 提前刹车 + 超调回退", dict(policy="P2"))):
         r = run(**kw)
-        over = (r["d_end"] - D_HANDOFF) / D_HANDOFF * 100
+        over = (r["d_end"] - D_AIM_PX) / D_AIM_PX * 100
         print(f"{tag:<26}{r['D_end']:<11.2f}{r['d_end']:<11.1f}"
               f"{over:+8.0f}%  {r['t']:.1f}s")
 
@@ -123,6 +125,6 @@ if __name__ == "__main__":
                     ("P2 提前刹车 + 超调回退", dict(policy="P2"))):
         kw2 = dict(kw); kw2["a_actual"] = 1.2
         r = run(**kw2)
-        over = (r["d_end"] - D_HANDOFF) / D_HANDOFF * 100
+        over = (r["d_end"] - D_AIM_PX) / D_AIM_PX * 100
         print(f"{tag:<26}{r['D_end']:<11.2f}{r['d_end']:<11.1f}"
               f"{over:+8.0f}%  {r['backed']:.2f} m")
