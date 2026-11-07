@@ -305,7 +305,7 @@ def main():
                              0.5 if track["lost"] < 3.0 else 0.2)
                     warn = (f"LOST {track['lost']:.1f}s  score={score:.2f}"
                             f"  R={trk._pad()}px -- still flying")
-                    if track["lost"] > 8.0:
+                    if track["lost"] > 20.0:
                         enter("PAUSE", f"丢失 {track['lost']:.1f}s 仍找不到")
 
             if state == "APPROACH" and track["d"] >= D_HANDOFF:

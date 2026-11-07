@@ -51,6 +51,9 @@ class TemplateTracker:
     REFEATURE_EVERY = 10
     TEMPLATE_REFRESH = 15      # 高分时每 15 帧用当前帧重取模板
     ROLLING_MIN_SCORE = 0.55   # 匹配分高于此才滚动更新模板（防漂移）
+    # ★ 用户明确：最终都能人工接管，所以阈值一律放宽，优先不中断
+    MIN_SCORE = 0.35           # 判"还在"的匹配分下限（原 0.45）
+    MIN_RED_RATIO = 0.15       # 中心红色占比下限（原 0.25）
 
     def __init__(self, ctx_scale=1.6, base_pad=40, pad_grow=20.0,
                  max_pad=120, decay=0.9):
@@ -206,9 +209,9 @@ class TemplateTracker:
                 nred = red.sum() / 255.0
                 # 期望面积 ≈ π(d/2)^2；只要达到期望的 25% 就算"中心是红的"
                 expect = max(4.0, 3.1416 * (dd / 2.0) ** 2)
-                red_ok = nred >= max(3.0, 0.25 * expect)
+                red_ok = nred >= max(2.0, self.MIN_RED_RATIO * expect)
 
-        ok = score >= 0.45 and red_ok
+        ok = score >= self.MIN_SCORE and red_ok
         if ok:
             self.centre = (float(cen[0]), float(cen[1]))
             self.lost_s = 0.0
