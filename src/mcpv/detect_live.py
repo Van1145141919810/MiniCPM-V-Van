@@ -33,6 +33,12 @@ FILL_MIN = 0.55      # 圆度下限
 AR_MIN, AR_MAX = 0.65, 1.55   # 长宽比范围
 MERGE_GAP = 3        # 形态学闭运算核（把反光打断的圆缝合）
 
+# ── 第二路：红度检测（对又小又淡的红点更稳）──────────────────
+RD_MIN = 45          # R - max(G,B) 下限。褐色窗帘实测只有 7 左右，红点 >100
+RD_AREA_MIN = 6      # 比 HSV 路更小也收（远距离红点只有几十像素）
+RD_FILL_MIN = 0.42   # 小目标被 JPEG 糊成不规则块，圆度放宽
+RD_DEDUP_PX = 12.0   # 与 HSV 路候选中心距离小于此视为同一个
+
 
 def detect_reds(bgr, max_cand=8):
     """返回按"越像红圆越靠前"排序的候选列表。"""
@@ -77,6 +83,45 @@ def detect_reds(bgr, max_cand=8):
                     "d": d, "area": a, "fill": fill, "ar": ar,
                     "ring_v": ring_v, "ring_s": ring_s, "paper": s_paper,
                     "box": (x, y, w, h), "score": score})
+    # ── 第二路：红度检测，补上"又小又淡"的红点 ──────────────
+    try:
+        b, g, r = (bgr[:, :, i].astype(np.int16) for i in range(3))
+        rd = r - np.maximum(g, b)
+        m2 = (rd >= RD_MIN) & (r >= 60)
+        m2 = (m2.astype(np.uint8)) * 255
+        m2 = cv2.morphologyEx(m2, cv2.MORPH_CLOSE,
+                              np.ones((MERGE_GAP, MERGE_GAP), np.uint8))
+        n2, _, st2, cen2 = cv2.connectedComponentsWithStats(m2, 8)
+    except Exception:
+        n2 = 0
+
+    for i in range(1, n2):
+        a = int(st2[i][4])
+        if a < RD_AREA_MIN:
+            continue
+        x, y, w, h = (int(st2[i][0]), int(st2[i][1]),
+                      int(st2[i][2]), int(st2[i][3]))
+        if w <= 0 or h <= 0:
+            continue
+        fill = a / float(w * h)
+        ar = w / float(h)
+        if fill < RD_FILL_MIN or not (0.45 <= ar <= 2.2):
+            continue
+        cx, cy = float(cen2[i][0]), float(cen2[i][1])
+        # 与已有候选去重
+        if any(math.hypot(cx - c["cx"], cy - c["cy"]) < RD_DEDUP_PX
+               for c in out):
+            continue
+        d = 2.0 * math.sqrt(a / math.pi)
+        rv, rs = _ring_stats(hsv_f, cx, cy, d, H_img, W_img)
+        s_paper = (min(1.0, max(0.0, (rv - 110.0) / 90.0)) * 0.6
+                   + min(1.0, max(0.0, (90.0 - rs) / 70.0)) * 0.4)
+        out.append({"cx": cx, "cy": cy, "d": d, "area": a, "fill": fill,
+                    "ar": ar, "ring_v": rv, "ring_s": rs, "paper": s_paper,
+                    "box": (x, y, w, h),
+                    "score": 0.5 * s_paper + 0.2 * min(1.0, d / 40.0),
+                    "lowconf": True})
+
     out.sort(key=lambda c: -c["score"])
     return out[:max_cand]
 

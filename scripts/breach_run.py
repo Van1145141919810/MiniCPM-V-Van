@@ -126,6 +126,10 @@ ENV_XY_MAX_M    = 65.0     # 水平硬围栏（相对起飞点）。我们任务
 ENV_Z_MIN_M     = 0.30     # 高度下限（相对起飞点）
 ENV_Z_MAX_M     = 35.0     # 高度上限
 BATT_WARN_V     = 14.0     # 电压低于此告警（6S）
+V_BLIND_MS      = 1.0      # 盲进速度（不知道距离，必须慢）
+BLIND_MAX_S     = 25.0     # 盲进最长时间（超时自动停）
+BLIND_FIND_PX   = 120.0    # 跟踪点附近多大范围里出现红点算"找到"
+BLIND_FIND_N    = 3        # 连续这么多帧出现才接上
 SCAN_YAW_RATE   = 0.22     # 扫视偏航角速度 rad/s（≈12.6°/s）
 SCAN_DEG        = 30.0     # 扫视幅度（单边）
 CLICK_TOL_PX = 45          # 点击容差：单击点离候选中心多远仍算选中
@@ -398,8 +402,8 @@ def main():
     def _try_stream(wait=8.0):
         try:
             v = VideoStream()
-            t0 = time.time()
-            while v.latest is None and time.time() - t0 < wait:
+            t_stream = time.time()
+            while v.latest is None and time.time() - t_stream < wait:
                 time.sleep(0.1)
             return v if v.latest is not None else None
         except Exception as e:
@@ -456,6 +460,7 @@ def main():
     stab = [0, None]      # [连续稳定帧数, 上一帧最优候选中心]
     origin = [None]       # 起飞点（第一次拿到的 pos），用于世界系围栏
     scan = {"on": False, "t0": 0.0}   # G 键扫视
+    blind = {"pix": None, "t0": 0.0, "hit_n": 0}   # 盲进
     manual_vel = [(0.0, 0.0, 0.0, 0.0)]
     manual_until = [0.0]
     manual = False
@@ -505,12 +510,27 @@ def main():
     def do_confirm():
         """确认当前选中的候选，初始化跟踪器并进入 TRACK。"""
         nonlocal manual          # ★ 必须声明：否则下面的 manual=False 只改局部变量
+        c0 = sel["cand"]
+
+        # ★ 盲进：没检出候选、但点了一个像素点 → 朝那里慢慢飞过去
+        if c0 is None:
+            bp = blind["pix"]
+            if bp is None:
+                print("  还没选目标：单击红点（或点一个大概位置走盲进）")
+                return
+            trk.init(frame, bp, half_size=28, d_px=None)
+            t_track[0] = time.time()
+            manual = False
+            miss[0] = 0
+            good_n[0] = 0
+            d_hist.clear()
+            blind["t0"] = time.time()
+            blind["hit_n"] = 0
+            enter("BLIND", f"盲进 ({bp[0]:.0f},{bp[1]:.0f})  {V_BLIND_MS:.1f} m/s")
+            return
+
         if stab[0] < ACQ_STABLE_N and state == "ACQUIRE":
             print(f"  目标还不稳定（{stab[0]}/{ACQ_STABLE_N} 帧），再稳一下再确认")
-            return
-        c0 = sel["cand"]
-        if c0 is None:
-            print("  还没选目标：先在画面上单击一下红点")
             return
         # 用当前帧重新对齐一次（选中到确认之间目标会动）
         if cands:
@@ -547,22 +567,25 @@ def main():
         if hit is None and pool:       # 容错：取离点击最近的候选
             order = sorted(pool, key=lambda q: math.hypot(q["cx"] - x,
                                                           q["cy"] - y))
-            d0 = math.hypot(order[0]["cx"] - x, order[0]["cy"] - y)
-            if d0 <= CLICK_TOL_PX:
+            dist0 = math.hypot(order[0]["cx"] - x, order[0]["cy"] - y)
+            if dist0 <= CLICK_TOL_PX:
                 hit = order[0]
                 if len(order) > 1:
                     d1 = math.hypot(order[1]["cx"] - x, order[1]["cy"] - y)
-                    if d1 - d0 < 30:      # 两个都挺近 → 容易选错，提醒一下
-                        print(f"  ⚠ 两个候选都在附近（{d0:.0f}px / {d1:.0f}px），"
+                    if d1 - dist0 < 30:   # 两个都挺近 → 容易选错，提醒一下
+                        print(f"  ⚠ 两个候选都在附近（{dist0:.0f}px / {d1:.0f}px），"
                               f"取了更近的 {order[0]['d']:.1f}px 那个；"
                               f"要选另一个请点得更准")
             else:
-                print(f"  没选中：最近的候选在 {d0:.0f}px 外"
-                      f"（容差 {CLICK_TOL_PX:.0f}px），请点到红点上")
+                blind["pix"] = (x, y)
+                print(f"  没命中候选（最近的在 {dist0:.0f}px 外）→ 记为盲进点 "
+                      f"({x:.0f},{y:.0f})，按回车开始慢慢前进")
                 return
         if hit is None:
-            print(f"  点击位置附近没有候选（当前检出 {len(pool)} 个）")
+            blind["pix"] = (x, y)
+            print(f"  当前没有候选 → 盲进点 ({x:.0f},{y:.0f})，按回车开始前进")
             return
+        blind["pix"] = None        # 命中候选时清掉盲进点
 
         sel["cand"] = hit
         print(f"  选中 d={hit['d']:.1f}px ({hit['cx']:.0f},{hit['cy']:.0f})"
@@ -721,6 +744,66 @@ def main():
                 text(vis, "已选中 → 按回车确认", (12, H - 92), 0.7,
                      (60, 220, 255), 2)
 
+        elif state == "BLIND":
+            # ★ 盲进：不知道距离，只按固定慢速往前飞，同时盯住点选的那块纹理。
+            ok, cen, score = trk.update(frame, dt, d_est=None)
+            if not ok:
+                cen = trk.predict(frame, dt)
+            # 在跟踪点附近找红点：连续 BLIND_FIND_N 帧出现就接上
+            found = None
+            if cands:
+                near = min(cands, key=lambda c: math.hypot(
+                    c["cx"] - cen[0], c["cy"] - cen[1]))
+                if math.hypot(near["cx"] - cen[0],
+                              near["cy"] - cen[1]) <= BLIND_FIND_PX:
+                    found = near
+            blind["hit_n"] = blind["hit_n"] + 1 if found else 0
+
+            if found is not None and blind["hit_n"] >= BLIND_FIND_N:
+                d0 = float(found["d"])
+                trk.init(frame, (found["cx"], found["cy"]),
+                         half_size=max(8, int(d0 * 1.1)), d_px=d0)
+                t_track[0] = time.time()
+                miss[0] = 0
+                good_n[0] = 0
+                d_hist.clear()
+                d_hist.append(d0)
+                sel["cand"] = found
+                if live:
+                    link.send_vel(0, 0, 0, 0)
+                enter("APPROACH",
+                      f"盲进找到红点 d={d0:.1f}px "
+                      f"≈{_state['FX']*MARKER_REAL_M/d0:.1f}m，自动接上跟踪")
+            else:
+                el_b = now - blind["t0"]
+                if el_b > BLIND_MAX_S:
+                    if live:
+                        link.send_vel(0, 0, 0, 0)
+                    enter("ACQUIRE", f"盲进 {el_b:.0f}s 超时，停下重新选")
+                if cen is not None:
+                    ex_b = (cen[0] - _state["CX"]) / _state["FX"]
+                    ey_b = (cen[1] - _state["CY"]) / _state["FY"]
+                    yr_b = max(-MAX_YAW, min(MAX_YAW, -K_YAW * ex_b))
+                    vz_b = max(-MAX_UP, min(MAX_UP, -K_UP * ey_b))
+                    if manual:
+                        pass                     # 手动时由循环末尾统一发
+                    elif now - last_sent > 0.1:
+                        last_sent = now
+                        if live:
+                            link.send_vel(V_BLIND_MS, 0.0, vz_b, yr_b)
+                        if now - last_print[0] > 0.5:
+                            last_print[0] = now
+                            what = (f"发现候选 d={found['d']:.1f}px "
+                                    f"({blind['hit_n']}/{BLIND_FIND_N})"
+                                    if found else "还没看到红点")
+                            print(f"    {'DRY ' if not live else ''}盲进 "
+                                  f"fwd={V_BLIND_MS:.1f} {el_b:4.1f}s  {what}")
+                    cv2.drawMarker(vis, (int(cen[0]), int(cen[1])),
+                                   (60, 200, 255), cv2.MARKER_TILTED_CROSS,
+                                   28, 2)
+                    text(vis, f"BLIND  {el_b:.1f}s  {V_BLIND_MS:.1f} m/s",
+                         (12, H - 120), 0.8, (60, 200, 255), 2)
+
         elif state in ("TRACK", "APPROACH", "RECAPTURE"):
             ok, cen, score = trk.update(
                 frame, dt, d_est=(d_hist[-1] if d_hist else None))
@@ -850,7 +933,8 @@ def main():
         scol = {"ACQUIRE": (60, 220, 255), "TRACK": (80, 240, 90),
                 "APPROACH": (80, 240, 90), "RECAPTURE": (60, 200, 255),
                 "HANDOFF": (0, 140, 255), "PAUSE": (60, 60, 240),
-                "MANUAL": (60, 60, 240)}.get(state, (235, 235, 235))
+                "MANUAL": (60, 60, 240), "BLIND": (60, 200, 255),
+                "SCAN": (60, 200, 255)}.get(state, (235, 235, 235))
         text(vis, f"STATE: {state}", (12, 30), 0.85, scol, 2)
         vlm_tag = ("  VLM:分析中…" if (vlm_started[0] and not vlm_state["done"])
                    else ("  VLM:已指认" if hint else ""))
