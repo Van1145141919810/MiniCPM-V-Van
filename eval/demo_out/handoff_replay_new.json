@@ -1,0 +1,88 @@
+{
+  "ts": "2026-11-09T21:15:37+08:00",
+  "state": "HANDOFF",
+  "target": {
+    "u": 936.0,
+    "v": 773.0,
+    "d_px": 49.57168870775802,
+    "dist_est_m": 6.318723613524573
+  },
+  "camera": {
+    "fx": 1566.149,
+    "fy": 1573.382,
+    "cx": 932.277,
+    "cy": 517.261,
+    "width": 1920,
+    "height": 1080,
+    "calib": "2026-11-04 (来自 S14 stereo_calib.yaml)"
+  },
+  "marker_cm": 20.0,
+  "transitions": [
+    {
+      "t": 0.8,
+      "from": "ACQUIRE",
+      "to": "TRACK",
+      "why": "人工确认 d=9.0px"
+    },
+    {
+      "t": 1.7,
+      "from": "TRACK",
+      "to": "APPROACH",
+      "why": "跟踪稳定"
+    },
+    {
+      "t": 14.2,
+      "from": "APPROACH",
+      "to": "RECAPTURE",
+      "why": "连续丢 3 帧"
+    },
+    {
+      "t": 15.5,
+      "from": "RECAPTURE",
+      "to": "APPROACH",
+      "why": "重捕获 score=0.84 连续3帧"
+    },
+    {
+      "t": 15.9,
+      "from": "APPROACH",
+      "to": "RECAPTURE",
+      "why": "连续丢 3 帧"
+    },
+    {
+      "t": 17.1,
+      "from": "RECAPTURE",
+      "to": "APPROACH",
+      "why": "检测兜底重锁 d=8.1px 白纸分0.61 ≈38.5m"
+    },
+    {
+      "t": 22.0,
+      "from": "APPROACH",
+      "to": "RECAPTURE",
+      "why": "连续丢 3 帧"
+    },
+    {
+      "t": 22.3,
+      "from": "RECAPTURE",
+      "to": "APPROACH",
+      "why": "检测兜底重锁 d=7.2px 白纸分0.56 ≈43.4m"
+    },
+    {
+      "t": 40.8,
+      "from": "APPROACH",
+      "to": "RECAPTURE",
+      "why": "连续丢 3 帧"
+    },
+    {
+      "t": 41.1,
+      "from": "RECAPTURE",
+      "to": "APPROACH",
+      "why": "检测兜底重锁 d=26.4px 白纸分0.94 ≈11.9m"
+    },
+    {
+      "t": 46.6,
+      "from": "APPROACH",
+      "to": "HANDOFF",
+      "why": "d_px=49.6 >= 48.2"
+    }
+  ]
+}
