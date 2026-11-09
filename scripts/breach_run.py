@@ -63,7 +63,7 @@ SSH_KEY   = str(Path.home() / ".ssh" / "dsh_drone")
 
 # ── ② 相机与目标 ────────────────────────────────────────────
 F_PX_1920 = 1566.1          # 焦距（像素）@1920 宽；换分辨率自动换算
-MARKER_REAL_M = 0.26        # ★ 红圆实际直径：A3=0.26，A4=0.20
+MARKER_REAL_M = 0.20        # ★ 红圆实际直径：A4=0.20（大场地用这个），A3=0.26
 
 # ── ③ 交接与安全距离（米，自动换像素）───────────────────────
 HANDOFF_DIST_M    = 6.5     # 到这个距离停住、交接
@@ -390,6 +390,7 @@ def main():
     vlm_consumed = [False]
     manual = False
     last_sent = 0.0
+    last_print = [0.0]
     lost_s = 0.0
     warn = ""
     trans = []
@@ -509,11 +510,23 @@ def main():
                 col = (80, 240, 90) if c is sel["cand"] else (
                     (60, 220, 255) if k == 0 else (150, 170, 190))
                 x, y, w, h = c["box"]
-                cv2.rectangle(vis, (x - 4, y - 4), (x + w + 4, y + h + 4), col, 2)
-                text(vis, f"{k+1}", (x - 2, y - 8), 0.55, col, 2)
+                pad = max(6, int(c["d"] * 0.6))
+                cv2.rectangle(vis, (x - pad, y - pad), (x + w + pad, y + h + pad),
+                              col, 2)
+                # ★ 标注像素直径 + 估算距离：举着飞机走近时可以直观看到数字在变
+                dist_m = (_state["F"] * MARKER_REAL_M / c["d"]
+                          if c["d"] > 0 else 0.0)
+                text(vis, f"{k+1}: {c['d']:.0f}px {dist_m:.1f}m",
+                     (x - pad, y - pad - 8), 0.6, col, 2)
 
+            if show_cands:
+                b = show_cands[0]
+                dm = (_state["F"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
+                text(vis, f"BEST  {b['d']:.1f} px   ~{dm:.1f} m   "
+                          f"(handoff {D_HANDOFF_PX:.0f} px = {HANDOFF_DIST_M:.1f} m)",
+                     (12, H - 120), 0.75, (120, 230, 120), 2)
             if sel["cand"] is not None:
-                text(vis, "PRESS ENTER TO CONFIRM", (12, H - 96), 0.7,
+                text(vis, "PRESS ENTER TO CONFIRM", (12, H - 92), 0.7,
                      (60, 220, 255), 2)
 
         elif state in ("TRACK", "APPROACH", "RECAPTURE"):
@@ -572,9 +585,12 @@ def main():
                     last_sent = now
                     if live:
                         link.send_vel(v_fwd, 0.0, vz, yr)
-                    if int(now * 2) % 4 == 0:
-                        print(f"    cmd fwd={v_fwd:.2f} vz={vz:.2f} yr={yr:.2f} "
-                              f"d_px={d_now:.1f} dist={dist_m:.1f}")
+                    if now - last_print[0] > 0.5:
+                        last_print[0] = now
+                        tag = "DRY " if not live else ""
+                        print(f"    {tag}cmd fwd={v_fwd:+.2f} vz={vz:+.2f} "
+                              f"yr={yr:+.2f} | d_px={d_now:5.1f} "
+                              f"dist={dist_m:5.1f}m score={score:.2f}")
 
                 text(vis, f"{d_now:.1f}px  {dist_m:.1f}m  v={v_fwd:.1f}",
                      (12, H - 120), 0.65, (120, 230, 120), 2)
