@@ -222,7 +222,7 @@ class VideoStream:
 def pull_frame_once():
     """兜底：scp 拉一张（1.5 s/帧，只在视频流连不上时用）。"""
     local = Path.home() / "AppData/Local/Temp" / "breach_frame.jpg"
-    r = _scp_from("~/cpmvbyhuang/frame.jpg", local)
+    r = _scp_from("/tmp/cpmv_frame.jpg", local)
     if r.returncode != 0 or not local.exists():
         return None
     return imread_unicode(local)
