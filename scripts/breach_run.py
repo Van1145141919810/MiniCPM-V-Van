@@ -81,7 +81,7 @@ MAX_YAW = 0.6               # 偏航速率上限（rad/s）
 MAX_UP  = 0.8               # 垂直速度上限（m/s）
 
 # ── ⑥ 跟踪器 ───────────────────────────────────────────────
-TRK_MIN_SCORE = 0.35
+TRK_MIN_SCORE = 0.28
 TRK_MIN_RED   = 0.15
 TRK_CTX_SCALE = 1.6
 TRK_PAD_BASE  = 40
@@ -91,6 +91,10 @@ TRK_PAD_GROW  = 20.0
 LOSE_SLOW1_S = 1.0          # 丢 >1s 减速到 50%
 LOSE_SLOW2_S = 3.0          # 丢 >3s 减速到 20%
 LOSE_PAUSE_S = 15.0         # 丢 >15s 悬停等人
+LOST_DEBOUNCE = 3           # ★ 连续丢这么多帧才判"真丢"（一帧失败只当抖动）
+D_SMOOTH_N    = 5           # ★ d_px 中位数滤波窗口（抑制单帧跳变）
+D_GATE_MIN    = 18.0        # 就近取候选的门限下限（px）
+D_GATE_RATIO  = 0.9         # 门限 = max(D_GATE_MIN, 0.9×上次直径)，防止串到旁边小目标
 
 # ── ⑧ VLM 语义指认 ─────────────────────────────────────────
 USE_VLM_HINT = True         # 起飞悬停时调一次，之后不再调
@@ -393,6 +397,10 @@ def main():
     vlm_started = [False]
     vlm_consumed = [False]
     hint_t = [0.0]
+    miss = [0]            # 连续丢失帧数（去抖用）
+    d_hist = []           # 最近几帧的 d_px（中位数滤波）
+    manual_vel = [(0.0, 0.0, 0.0, 0.0)]
+    manual_until = [0.0]
     manual = False
     last_sent = 0.0
     last_print = [0.0]
@@ -442,12 +450,15 @@ def main():
         trk.init(frame, (c0["cx"], c0["cy"]),
                  half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
         t_track[0] = time.time()
+        miss[0] = 0                      # ★ 清丢失计数
+        d_hist.clear()                   # ★ 清上一次的尺度历史
+        d_hist.append(float(c0["d"]))
         enter("TRACK", f"人工确认 d={c0['d']:.1f}px")
 
     def on_mouse(e, x, y, flags, param):
         if state not in ("ACQUIRE", "PAUSE"):
             return
-        if e not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
+        if e != cv2.EVENT_LBUTTONDOWN:
             return
         sc = disp_scale[0]
         x, y = x / sc, y / sc          # 窗口坐标 → 原图坐标
@@ -480,10 +491,8 @@ def main():
             return
 
         sel["cand"] = hit
-        print(f"  选中 d={hit['d']:.1f}px ({hit['cx']:.0f},{hit['cy']:.0f})")
-        if e == cv2.EVENT_LBUTTONDBLCLK:   # 双击直接确认
-            print("  双击 → 直接确认")
-            do_confirm()
+        print(f"  选中 d={hit['d']:.1f}px ({hit['cx']:.0f},{hit['cy']:.0f})"
+              f"  → 按回车确认")
 
     show_cands = []
     disp_scale = [1.0]
@@ -596,25 +605,44 @@ def main():
                           f"(handoff {D_HANDOFF_PX:.0f} px = {HANDOFF_DIST_M:.1f} m)",
                      (12, H - 120), 0.75, (120, 230, 120), 2)
             if sel["cand"] is not None:
-                text(vis, "已选中 → 回车确认（或直接双击）", (12, H - 92), 0.7,
+                text(vis, "已选中 → 按回车确认", (12, H - 92), 0.7,
                      (60, 220, 255), 2)
 
         elif state in ("TRACK", "APPROACH", "RECAPTURE"):
-            ok, cen, score = trk.update(frame, dt, d_est=None)
+            ok, cen, score = trk.update(
+                frame, dt, d_est=(d_hist[-1] if d_hist else None))
             if ok:
-                near = min(cands, key=lambda c: math.hypot(
-                    c["cx"] - cen[0], c["cy"] - cen[1])) if cands else None
-                d_now = near["d"] if (near and math.hypot(
-                    near["cx"] - cen[0], near["cy"] - cen[1]) < 40) else 0.0
+                miss[0] = 0
                 lost_s = 0.0
+                # ★ 取 d_px：门限随目标大小自适应。
+                #   固定 40 px 会把旁边 12 px 的红绿灯也算进来，
+                #   导致距离在 6~25 m 之间乱跳（现场日志实测）。
+                d_new = 0.0
+                if cands:
+                    near = min(cands, key=lambda c: math.hypot(
+                        c["cx"] - cen[0], c["cy"] - cen[1]))
+                    dn = math.hypot(near["cx"] - cen[0], near["cy"] - cen[1])
+                    gate = max(D_GATE_MIN,
+                               D_GATE_RATIO * (d_hist[-1] if d_hist else 24.0))
+                    if dn <= gate:
+                        d_new = near["d"]
+                if d_new > 0:
+                    d_hist.append(d_new)
+                    d_hist[:] = d_hist[-D_SMOOTH_N:]
+                d_now = float(np.median(d_hist)) if d_hist else 0.0
                 if state == "RECAPTURE":
                     enter("APPROACH", f"重捕获 score={score:.2f}")
             else:
+                miss[0] += 1
                 cen = trk.predict(frame, dt)
                 lost_s = trk.lost_s
-                d_now = 0.0
-                if lost_s > 0.3 and state == "APPROACH":
-                    enter("RECAPTURE", f"丢失 {lost_s:.1f}s，光流外推")
+                # ★ 丢了也沿用已平滑的尺度，不要清 0，否则距离会跳
+                d_now = float(np.median(d_hist)) if d_hist else 0.0
+                # ★ 去抖：连续丢 LOST_DEBOUNCE 帧才算真丢。
+                #   现场日志里"丢一帧就切 RECAPTURE、下一帧又切回来"
+                #   来回抖了十几次，全是噪声。
+                if miss[0] >= LOST_DEBOUNCE and state in ("APPROACH", "TRACK"):
+                    enter("RECAPTURE", f"连续丢 {miss[0]} 帧")
                 if lost_s > LOSE_PAUSE_S:
                     enter("PAUSE", f"丢失 {lost_s:.1f}s，悬停等人")
                     link.send_vel(0, 0, 0, 0)
@@ -635,7 +663,7 @@ def main():
                 elif lost_s > LOSE_SLOW1_S:
                     v_allow *= 0.5
                 if manual:
-                    v_allow = 0.0
+                    v_allow = 0.0   # 手动期间不发自动前进指令
                 v_fwd = max(V_MIN_MS if dist_m > HANDOFF_DIST_M * 1.05 else 0.0,
                             min(V_MAX_MS, v_allow))
 
@@ -651,7 +679,19 @@ def main():
                     v_fwd = -V_MIN_MS * 0.6
                     warn = f"TOO CLOSE  d_px={d_now:.0f}"
 
-                if now - last_sent > 0.1:
+                if manual:
+                    # ★ 手动接管：不发自动指令，只发手动速度（带 0.45 s latch）
+                    if now - last_sent > 0.1:
+                        last_sent = now
+                        if now < manual_until[0]:
+                            mv = manual_vel[0]
+                        else:
+                            mv = (0.0, 0.0, 0.0, 0.0)
+                        if live:
+                            link.send_vel(*mv)
+                        print(f"    MANUAL vel={mv[0]:+.1f},{mv[1]:+.1f},"
+                              f"{mv[2]:+.1f},{mv[3]:+.1f} | d_px={d_now:5.1f}")
+                elif now - last_sent > 0.1:
                     last_sent = now
                     if live:
                         link.send_vel(v_fwd, 0.0, vz, yr)
@@ -733,17 +773,28 @@ def main():
             do_confirm()
         elif kb in (ord("w"), ord("a"), ord("s"), ord("d"),
                     ord("r"), ord("f"), ord("q"), ord("e")):
-            manual = True
-            enter("MANUAL", "人接管")
+            # ★ 手动接管**不改变状态**：跟踪继续，只是不发自动指令。
+            #   原来会 enter("MANUAL")，导致 trk 停止更新、模板过期，
+            #   按 T 回来时已经跟丢。
             VEL = {ord("w"): (0.5, 0, 0, 0), ord("s"): (-0.5, 0, 0, 0),
                    ord("a"): (0, 0.5, 0, 0), ord("d"): (0, -0.5, 0, 0),
                    ord("r"): (0, 0, 0.4, 0), ord("f"): (0, 0, -0.4, 0),
                    ord("q"): (0, 0, 0, 0.5), ord("e"): (0, 0, 0, -0.5)}
+            manual_vel[0] = VEL[kb]
+            manual_until[0] = now + 0.45
+            if not manual:
+                manual = True
+                print("  ★ 手动接管（跟踪仍在后台跑）→ 按 T 交回自动")
             if live:
                 link.send_vel(*VEL[kb])
-        elif kb == ord("t") and state == "MANUAL":
-            manual = False
-            enter("APPROACH", "T 恢复")
+        elif kb == ord("t"):
+            if manual:
+                manual = False
+                print("  ★ T：交回自动接近")
+            elif state == "PAUSE":
+                enter("ACQUIRE", "T：重新选目标")
+            else:
+                print("  （当前不是手动接管状态，T 无效）")
         elif kb == 32:
             link.send_vel(0, 0, 0, 0)
             print("  ⏹ 急停")
