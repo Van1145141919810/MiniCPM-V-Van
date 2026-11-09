@@ -32,7 +32,11 @@ DRONE = "visbot@192.168.2.20"
 DRONE_IP = "192.168.2.20"
 VIDEO_PORT = 8890
 SSH_KEY = str(Path.home() / ".ssh" / "dsh_drone")
-F_PX_1920 = 1566.1
+# 与 breach_run.py 同一套内参（来自 S14 stereo_calib.yaml 2026-11-04）
+FX_PX_1920 = 1566.149
+FY_PX_1920 = 1573.382
+CX_PX_1920 = 932.277
+CY_PX_1920 = 517.261
 
 MARKERS = [("A4 20 cm", 0.20), ("A3 26 cm", 0.26), ("旧 15 cm", 0.15)]
 DISTS = [50.0, 35.0, 20.0, 10.0, 6.5, 3.0]
@@ -115,8 +119,12 @@ def report(info):
         print("\n没有可用视频流，无法换算。")
         return
     w = info["w"]
-    f = F_PX_1920 * w / 1920.0
-    print(f"\n③ 按 {w} 宽换算（等效焦距 {f:.0f} px）")
+    h = info["h"]
+    f = FX_PX_1920 * w / 1920.0
+    cx = CX_PX_1920 * w / 1920.0
+    cy = CY_PX_1920 * h / 1080.0
+    print(f"\n③ 按 {w}x{h} 换算：fx={f:.1f} fy={FY_PX_1920*h/1080.0:.1f} "
+          f"cx={cx:.1f} cy={cy:.1f}（主点不在画面中心）")
     print(f"{'红圆':<12}" + "".join(f"{d:>8.0f}m" for d in DISTS))
     print("-" * 64)
     for name, real in MARKERS:

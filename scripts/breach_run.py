@@ -62,7 +62,20 @@ VIDEO_PORT = 8890           # TCP 视频流
 SSH_KEY   = str(Path.home() / ".ssh" / "dsh_drone")
 
 # ── ② 相机与目标 ────────────────────────────────────────────
-F_PX_1920 = 1566.1          # 焦距（像素）@1920 宽；换分辨率自动换算
+# ★ 相机内参（直接取自同学 S14 的 stereo_calib.yaml，2026-11-04 标定，
+#   41 对图，rms_left=0.77 px，左目 1920x1080）。
+#   注意：主点**不是**画面中心！cx=932.3 而 W/2=960，差 27.7 px；
+#   cy=517.3 而 H/2=540，差 22.7 px。用 W/2 当主点会让"正中"判断偏 1°。
+FX_PX_1920 = 1566.149       # fx
+FY_PX_1920 = 1573.382       # fy（与 fx 差 0.46%，垂直控制要用 fy）
+CX_PX_1920 = 932.277        # cx（主点横坐标）
+CY_PX_1920 = 517.261        # cy（主点纵坐标）
+CALIB_WH   = (1920, 1080)   # 标定分辨率
+CALIB_DATE = "2026-11-04 (来自 S14 stereo_calib.yaml)"
+# 畸变 D1 = [-0.02112, 0.09024, -0.00740, -0.00156, 0]，很小：
+#   边缘处径向位移约 2~3 px，中心 <1 px，所以默认不做去畸变
+#   （做了要每帧多花十几毫秒，收益不抵）。
+DIST_COEFFS = (-0.0211200, 0.0902393, -0.0073969, -0.0015599, 0.0)
 MARKER_REAL_M = 0.20        # ★ 红圆实际直径：A4=0.20（大场地用这个），A3=0.26
 
 # ── ③ 交接与安全距离（米，自动换像素）───────────────────────
@@ -125,17 +138,23 @@ HINT_TTL_S   = 8.0         # ★ VLM 粗框的有效期。
 # ═══════════════════════════════════════════════════════════════════
 #  派生量（不要手改）
 # ═══════════════════════════════════════════════════════════════════
-_state = {"F": F_PX_1920, "W": 1920}
+_state = {"FX": FX_PX_1920, "FY": FY_PX_1920,
+          "CX": CX_PX_1920, "CY": CY_PX_1920, "W": 1920, "H": 1080}
 
 
-def set_frame_size(w):
-    """拿到第一帧后调用：按实际宽度换算焦距与像素阈值。"""
-    _state["W"] = w
-    _state["F"] = F_PX_1920 * w / 1920.0
+def set_frame_size(w, h=None):
+    """拿到第一帧后调用：按实际分辨率等比换算内参。"""
+    h = int(h) if h else int(round(w * CALIB_WH[1] / CALIB_WH[0]))
+    kx = w / float(CALIB_WH[0])
+    ky = h / float(CALIB_WH[1])
+    _state.update({"W": w, "H": h,
+                   "FX": FX_PX_1920 * kx, "FY": FY_PX_1920 * ky,
+                   "CX": CX_PX_1920 * kx, "CY": CY_PX_1920 * ky})
 
 
 def dpix_at(dist_m):
-    return _state["F"] * MARKER_REAL_M / max(dist_m, 0.1)
+    """距离(米) → 红圆像素直径（用 fx）。"""
+    return _state["FX"] * MARKER_REAL_M / max(dist_m, 0.1)
 
 
 def text(img, s, xy, scale=0.6, color=(235, 235, 235), thick=1):
@@ -376,25 +395,42 @@ def main():
         return 1
 
     # 起视频流
-    vs = None
-    try:
-        vs = VideoStream()
-        t0 = time.time()
-        while vs.latest is None and time.time() - t0 < 8:
-            time.sleep(0.1)
-    except Exception as e:
-        print(f"  ✗ 视频流连不上：{e}")
+    def _try_stream(wait=8.0):
+        try:
+            v = VideoStream()
+            t0 = time.time()
+            while v.latest is None and time.time() - t0 < wait:
+                time.sleep(0.1)
+            return v if v.latest is not None else None
+        except Exception as e:
+            print(f"  ✗ 视频流连不上：{e}")
+            return None
+
+    vs = _try_stream()
+    if vs is None:
+        # ★ 飞机重启后 /tmp 被清空，grabd/vstream 都不在了 —— 自动拉起
+        print("  机上推流没起，自动启动（hd 模式）…")
+        _ssh(["bash ~/cpmvbyhuang/start_grabd.sh hd"], timeout=40)
+        for k in range(3):
+            time.sleep(4)
+            vs = _try_stream(6.0)
+            if vs is not None:
+                print("  推流已恢复")
+                break
+        if vs is None:
+            print("  ⚠ 自动启动失败，退回 scp 单帧（很慢，1.5 s/帧）")
 
     frame = vs.latest if (vs and vs.latest is not None) else pull_frame_once()
     if frame is None:
         print("✗ 拿不到画面")
         return 1
     H, W = frame.shape[:2]
-    set_frame_size(W)
+    set_frame_size(W, H)
     D_HANDOFF_PX = dpix_at(HANDOFF_DIST_M)
     D_FLOOR_PX = dpix_at(HARD_FLOOR_DIST_M)
-    print(f"画面 {W}x{H}   等效焦距 {_state['F']:.0f}   "
-          f"红圆 {MARKER_REAL_M*100:.0f} cm")
+    print(f"画面 {W}x{H}   红圆 {MARKER_REAL_M*100:.0f} cm")
+    print(f"  内参 fx={_state['FX']:.1f} fy={_state['FY']:.1f} "
+          f"cx={_state['CX']:.1f} cy={_state['CY']:.1f}   ({CALIB_DATE})")
     print(f"  交接 {HANDOFF_DIST_M:.1f} m → d_px {D_HANDOFF_PX:.1f}   "
           f"硬底线 {HARD_FLOOR_DIST_M:.1f} m → d_px {D_FLOOR_PX:.1f}")
     if vs:
@@ -609,13 +645,13 @@ def main():
                 pad = max(6, int(c["d"] * 0.6))
                 cv2.rectangle(vis, (x - pad, y - pad),
                               (x + w + pad, y + h + pad), col, 2)
-                dist_m = (_state["F"] * MARKER_REAL_M / c["d"]
+                dist_m = (_state["FX"] * MARKER_REAL_M / c["d"]
                           if c["d"] > 0 else 0.0)
                 text(vis, f"{k+1}: {c['d']:.0f}px {dist_m:.1f}m",
                      (x - pad, y - pad - 8), 0.6, col, 2)
             if show_cands and state == "ACQUIRE":
                 b = show_cands[0]
-                dm = (_state["F"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
+                dm = (_state["FX"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
                 text(vis, f"BEST  {b['d']:.1f} px   ~{dm:.1f} m   "
                           f"(handoff {D_HANDOFF_PX:.0f} px = "
                           f"{HANDOFF_DIST_M:.1f} m)",
@@ -677,7 +713,7 @@ def main():
                 hint = None
             if show_cands:
                 b = show_cands[0]
-                dm = (_state["F"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
+                dm = (_state["FX"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
                 text(vis, f"BEST  {b['d']:.1f} px   ~{dm:.1f} m   "
                           f"(handoff {D_HANDOFF_PX:.0f} px = {HANDOFF_DIST_M:.1f} m)",
                      (12, H - 120), 0.75, (120, 230, 120), 2)
@@ -734,7 +770,7 @@ def main():
                     enter("APPROACH", "跟踪稳定")
 
             if state in ("APPROACH", "RECAPTURE") and d_now > 0:
-                dist_m = _state["F"] * MARKER_REAL_M / d_now
+                dist_m = _state["FX"] * MARKER_REAL_M / d_now
                 # 刹车允许速度
                 v_allow = math.sqrt(max(0.0, 2 * A_DEC_MS2 *
                                        (dist_m - HANDOFF_DIST_M)))
@@ -747,10 +783,11 @@ def main():
                 v_fwd = max(V_MIN_MS if dist_m > HANDOFF_DIST_M * 1.05 else 0.0,
                             min(V_MAX_MS, v_allow))
 
-                # 把目标拉到画面中心：偏航 + 垂直
-                cx_img, cy_img = W / 2.0, H / 2.0
-                ex = (cen[0] - cx_img) / _state["F"]
-                ey = (cen[1] - cy_img) / _state["F"]
+                # ★ 把目标拉到**光轴**（真实主点），不是画面几何中心。
+                #   主点 cx=932.3 而 W/2=960，差 27.7 px —— 用 W/2 会让
+                #   目标明明在光轴上却被判成偏了 1°，长期会把飞机带偏。
+                ex = (cen[0] - _state["CX"]) / _state["FX"]   # 水平角正切
+                ey = (cen[1] - _state["CY"]) / _state["FY"]   # 垂直角正切
                 yr = max(-MAX_YAW, min(MAX_YAW, -K_YAW * ex))
                 vz = max(-MAX_UP, min(MAX_UP, -K_UP * ey))
 
@@ -784,7 +821,10 @@ def main():
                            "state": "HANDOFF",
                            "target": {"u": cen[0], "v": cen[1], "d_px": d_now,
                                       "dist_est_m": dist_m},
-                           "camera": {"fx": _state["F"], "width": W, "height": H},
+                           "camera": {"fx": _state["FX"], "fy": _state["FY"],
+                                      "cx": _state["CX"], "cy": _state["CY"],
+                                      "width": W, "height": H,
+                                      "calib": CALIB_DATE},
                            "marker_cm": MARKER_REAL_M * 100,
                            "transitions": trans}
                     out = ROOT / "eval" / "demo_out" / \
@@ -814,7 +854,8 @@ def main():
         text(vis, f"STATE: {state}", (12, 30), 0.85, scol, 2)
         vlm_tag = ("  VLM:分析中…" if (vlm_started[0] and not vlm_state["done"])
                    else ("  VLM:已指认" if hint else ""))
-        text(vis, f"{W}x{H}  {fps_ema:.1f}fps  cand={len(cands)}" + vlm_tag,
+        text(vis, f"{W}x{H}  {fps_ema:.1f}fps  cand={len(cands)}"
+                  f"  cx={_state['CX']:.0f}" + vlm_tag,
              (W - 420, 30), 0.55, (200, 200, 200), 1)
         if warn:
             text(vis, warn, (12, H - 148), 0.7, (60, 60, 240), 2)
