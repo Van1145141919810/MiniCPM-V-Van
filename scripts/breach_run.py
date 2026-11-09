@@ -436,20 +436,22 @@ def main():
 
     def do_confirm():
         """确认当前选中的候选，初始化跟踪器并进入 TRACK。"""
+        nonlocal manual          # ★ 必须声明：否则下面的 manual=False 只改局部变量
         c0 = sel["cand"]
         if c0 is None:
             print("  还没选目标：先在画面上单击一下红点")
             return
         # 用当前帧重新对齐一次（选中到确认之间目标会动）
         if cands:
-            near = min(cands, key=lambda q: math.hypot(
+            q_near = min(cands, key=lambda q: math.hypot(
                 q["cx"] - c0["cx"], q["cy"] - c0["cy"]))
-            if math.hypot(near["cx"] - c0["cx"],
-                          near["cy"] - c0["cy"]) < 40:
-                c0 = near
+            if math.hypot(q_near["cx"] - c0["cx"],
+                          q_near["cy"] - c0["cy"]) < 40:
+                c0 = q_near
         trk.init(frame, (c0["cx"], c0["cy"]),
                  half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
         t_track[0] = time.time()
+        manual = False                   # ★ 新目标：退出手动接管
         miss[0] = 0                      # ★ 清丢失计数
         d_hist.clear()                   # ★ 清上一次的尺度历史
         d_hist.append(float(c0["d"]))
@@ -460,8 +462,8 @@ def main():
             return
         if e != cv2.EVENT_LBUTTONDOWN:
             return
-        sc = disp_scale[0]
-        x, y = x / sc, y / sc          # 窗口坐标 → 原图坐标
+        dsc = disp_scale[0]
+        x, y = x / dsc, y / dsc        # 窗口坐标 → 原图坐标
 
         pool = cands if cands else show_cands   # ★ 用实时候选，不用旧列表
         hit = None
@@ -526,6 +528,7 @@ def main():
             continue
 
         now = time.time()
+        warn = ""          # ★ 每帧复位，否则 "TOO CLOSE" 会一直挂在屏上
         dt = max(1e-3, min(1.0, now - last_frame_t))
         last_frame = frame
         last_frame_t = now
@@ -645,7 +648,8 @@ def main():
                     enter("RECAPTURE", f"连续丢 {miss[0]} 帧")
                 if lost_s > LOSE_PAUSE_S:
                     enter("PAUSE", f"丢失 {lost_s:.1f}s，悬停等人")
-                    link.send_vel(0, 0, 0, 0)
+                    if live:
+                        link.send_vel(0, 0, 0, 0)
 
             if state == "TRACK" and score >= TRK_MIN_SCORE:
                 if t_track[0] == 0.0:
@@ -679,19 +683,10 @@ def main():
                     v_fwd = -V_MIN_MS * 0.6
                     warn = f"TOO CLOSE  d_px={d_now:.0f}"
 
-                if manual:
-                    # ★ 手动接管：不发自动指令，只发手动速度（带 0.45 s latch）
-                    if now - last_sent > 0.1:
-                        last_sent = now
-                        if now < manual_until[0]:
-                            mv = manual_vel[0]
-                        else:
-                            mv = (0.0, 0.0, 0.0, 0.0)
-                        if live:
-                            link.send_vel(*mv)
-                        print(f"    MANUAL vel={mv[0]:+.1f},{mv[1]:+.1f},"
-                              f"{mv[2]:+.1f},{mv[3]:+.1f} | d_px={d_now:5.1f}")
-                elif now - last_sent > 0.1:
+                # ★ 手动时不发任何自动指令；手动速度在循环末尾统一发送，
+                #   这样在 PAUSE / TRACK / HANDOFF 下也能手动飞（原来只有
+                #   APPROACH/RECAPTURE 才有 latch 重发，其它状态只发一包）。
+                if not manual and now - last_sent > 0.1:
                     last_sent = now
                     if live:
                         link.send_vel(v_fwd, 0.0, vz, yr)
@@ -706,7 +701,8 @@ def main():
                      (12, H - 120), 0.65, (120, 230, 120), 2)
 
                 if d_now >= D_HANDOFF_PX:
-                    link.send_vel(0, 0, 0, 0)
+                    if live:
+                        link.send_vel(0, 0, 0, 0)
                     enter("HANDOFF", f"d_px={d_now:.1f} >= {D_HANDOFF_PX:.1f}")
                     rec = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"),
                            "state": "HANDOFF",
@@ -792,24 +788,38 @@ def main():
                 manual = False
                 print("  ★ T：交回自动接近")
             elif state == "PAUSE":
-                enter("ACQUIRE", "T：重新选目标")
+                sel["cand"] = None       # ★ 清旧选择，必须重新点
+                enter("ACQUIRE", "T：重新选目标（请重新单击红点）")
             else:
                 print("  （当前不是手动接管状态，T 无效）")
         elif kb == 32:
-            link.send_vel(0, 0, 0, 0)
-            print("  ⏹ 急停")
+            if live:
+                link.send_vel(0, 0, 0, 0)
+            print("  ⏹ 急停" + ("" if live else "（dryrun：仅记录）"))
 
         if a.headless and a.seconds > 0 and (time.time() - t0) > a.seconds:
             print(f"\n[headless] 跑满 {a.seconds}s，退出")
             break
 
+        # ══ 手动速度统一发送（与状态无关）══════════════════════
+        #   任何状态下按 WASD/RF/QE 都能持续飞，0.45 s latch 模拟"按住"。
+        if manual and now - last_sent > 0.1:
+            last_sent = now
+            mv = manual_vel[0] if now < manual_until[0] else (0.0, 0.0, 0.0, 0.0)
+            if live:
+                link.send_vel(*mv)
+            if now - last_print[0] > 0.5:
+                last_print[0] = now
+                print(f"    MANUAL vel={mv[0]:+.1f},{mv[1]:+.1f},"
+                      f"{mv[2]:+.1f},{mv[3]:+.1f} | state={state}")
+
         # PAUSE：保持原地悬停（不动设定点会掉，见 README 红线 3）
-        if state == "PAUSE" and live and now - last_sent > 0.2:
+        if state == "PAUSE" and live and not manual and now - last_sent > 0.2:
             last_sent = now
             link.send_vel(0, 0, 0, 0)
 
         # 到达 HANDOFF 后停住不动
-        if state == "HANDOFF":
+        if state == "HANDOFF" and live:
             if int(now * 2) % 2 == 0:
                 link.send_vel(0, 0, 0, 0)
 
