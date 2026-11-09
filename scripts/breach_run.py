@@ -419,6 +419,62 @@ def _vlm_worker(frame, slot):
     slot["done"] = True
 
 
+def vlm_pick_candidate(frame, cands, n_max=4, tile=220):
+    """把前 n_max 个候选裁成并排编号图，让 VLM 选"哪一个是红色圆形标记"。
+
+    返回 (选中的候选 dict 或 None, 原文, 耗时秒)。
+    ★ 这是实测唯一可靠的 VLM 用法：在有限选项里做比较判断。
+    """
+    if len(cands) < 2:
+        return None, "", 0.0      # 只有一个候选时没必要问
+    from mcpv.vlm import ask_crop
+    picks = cands[:n_max]
+    tiles = []
+    for i, q in enumerate(picks, 1):
+        h = max(48, int(q["d"] * 1.5))
+        cx, cy = int(q["cx"]), int(q["cy"])
+        x0, y0 = max(0, cx - h), max(0, cy - h)
+        x1 = min(frame.shape[1], cx + h)
+        y1 = min(frame.shape[0], cy + h)
+        t = frame[y0:y1, x0:x1]
+        if t.size == 0:
+            continue
+        t = cv2.resize(t, (tile, tile), interpolation=cv2.INTER_LINEAR)
+        cv2.rectangle(t, (0, 0), (tile - 1, tile - 1), (255, 255, 255), 2)
+        cv2.putText(t, str(i), (8, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+                    (0, 255, 255), 3)
+        tiles.append(t)
+    if len(tiles) < 2:
+        return None, "", 0.0
+    grid = np.hstack(tiles)
+    qtext = (f"这张图里并排着 {len(tiles)} 块局部画面，每块左上角有编号。"
+             "只有其中一块是从远处拍到的【红色圆形标记】（人工贴的靶标），"
+             "其余是墙面、砖、灯、地面等。哪一个编号是红色圆形标记？只回答一个数字。")
+    t0 = time.time()
+    try:
+        ans, _ = ask_crop(grid, qtext, timeout=VLM_TIMEOUT)
+    except Exception as exc:
+        print(f"  ⚠ VLM 对比失败：{type(exc).__name__}")
+        return None, "", time.time() - t0
+    dt = time.time() - t0
+    import re
+    m = re.search(r"\d+", ans or "")
+    if not m:
+        return None, ans or "", dt
+    k = int(m.group(0))
+    if not (1 <= k <= len(picks)):
+        return None, ans or "", dt
+    return picks[k - 1], ans or "", dt
+
+
+def _vlm_pick_worker(frame, cands, slot):
+    best, raw, dt = vlm_pick_candidate(frame, cands)
+    slot["pick"] = best
+    slot["raw"] = raw
+    slot["dt"] = dt
+    slot["done"] = True
+
+
 def rank_by_hint(cands, hint):
     if not cands:
         return []
@@ -546,7 +602,12 @@ def main():
     state = "ACQUIRE"
     cands, ranked, hint = [], [], None
     sel = {"cand": None}
-    vlm_state = {"done": False, "hint": None}
+    vlm_state = {"done": False, "hint": None, "pick": None,
+                 "raw": "", "dt": 0.0}
+    vlm_mark = [None]      # VLM 选中的候选位置（画星标用）
+    confirm_pos = [None]   # 人工确认时的目标位置（VLM 事后核对用）
+    vlm_log = {}           # 写进交接 JSON 的 VLM 记录
+    vlm_checked = [False]
     vlm_started = [False]
     vlm_consumed = [False]
     hint_t = [0.0]
@@ -646,6 +707,7 @@ def main():
             if math.hypot(q_near["cx"] - c0["cx"],
                           q_near["cy"] - c0["cy"]) < 40:
                 c0 = q_near
+        confirm_pos[0] = (c0["cx"], c0["cy"])
         trk.init(frame, (c0["cx"], c0["cy"]),
                  half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
         t_track[0] = time.time()
@@ -666,10 +728,10 @@ def main():
 
         pool = cands if cands else show_cands   # ★ 用实时候选，不用旧列表
         hit = None
-        for c in pool:                 # 先按"点在框内"找
-            bx, by, bw, bh = c["box"]
+        for cd in pool:                # 先按"点在框内"找
+            bx, by, bw, bh = cd["box"]
             if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
-                hit = c
+                hit = cd
                 break
         if hit is None and pool:       # 容错：取离点击最近的候选
             order = sorted(pool, key=lambda q: math.hypot(q["cx"] - x,
@@ -808,35 +870,39 @@ def main():
             # ★ VLM 必须放后台线程：一次生成要几秒到几十秒，
             #   同步调用会让 imshow/waitKey 停住，窗口被判"未响应"（实测踩过）。
             #   而且等目标稳定后再送图：模糊/晃动帧会让 VLM 框错（实测 4 次错 3 次）。
-            if use_vlm and not vlm_started[0] and acq_ready:
+            # ★ 候选 ≥2 才问（只有一个时没必要，也省 1 秒）
+            if use_vlm and not vlm_started[0] and acq_ready and len(cands) >= 2:
                 vlm_started[0] = True
-                th = threading.Thread(target=_vlm_worker,
-                                      args=(frame.copy(), vlm_state),
+                th = threading.Thread(target=_vlm_pick_worker,
+                                      args=(frame.copy(),
+                                            [dict(c) for c in cands[:4]],
+                                            vlm_state),
                                       daemon=True)
                 th.start()
-                print("  [VLM] 后台分析中（不阻塞画面）…")
+                print(f"  [VLM] 后台对比 {min(len(cands), 4)} 个候选…"
+                      f"（并排编号，只回答数字）")
 
             if vlm_state["done"] and not vlm_consumed[0]:
                 vlm_consumed[0] = True
-                hint = vlm_state["hint"]
-                if hint:
-                    print(f"  [VLM] 粗框 ({hint['cx']:.0f},{hint['cy']:.0f})")
-                    print(f"        原文：{(hint.get('raw') or '')[:60]}")
+                pick = vlm_state.get("pick")
+                raw = vlm_state.get("raw") or ""
+                dtv = vlm_state.get("dt") or 0.0
+                if pick is not None:
+                    hint = {"cx": pick["cx"], "cy": pick["cy"],
+                            "raw": raw, "d": pick["d"]}
+                    vlm_mark[0] = (pick["cx"], pick["cy"])
+                    print(f"  [VLM] 选中候选 d={pick['d']:.1f}px "
+                          f"({pick['cx']:.0f},{pick['cy']:.0f})  "
+                          f"白纸分{pick.get('paper', 0):.2f}  {dtv:.1f}s")
+                    print(f"        原文：{raw[:50]}")
+                    print(f"        ≈{_state['FX']*MARKER_REAL_M/max(pick['d'],0.1):.1f} m")
                 else:
-                    print("  [VLM] 无结果，按纯 CV 排序")
-                # ★ VLM 会框错（实测 4 次里 3 次偏差 300+ px）。
-                #   若没有任何红色候选落在它附近，就当它没说。
-                #   这个校验只做一次（放在消费分支里），否则每帧都打印。
+                    hint = None
+                    print(f"  [VLM] 没选出（原文「{raw[:30]}」）→ 按纯 CV 排序")
+                # 现在 VLM 给的是"选中了哪个候选"，不是粗框坐标，
+                # 所以不再需要"离红点太远就丢弃"的校验。
                 if hint is not None:
                     hint_t[0] = now
-                if hint is not None and cands:
-                    dmin = min(math.hypot(c["cx"] - hint["cx"],
-                                          c["cy"] - hint["cy"]) for c in cands)
-                    if dmin > HINT_MAX_DIST:
-                        print(f"  [VLM] 粗框附近 {dmin:.0f}px 内没有红点 → 丢弃")
-                        hint = None
-                    else:
-                        print(f"  [VLM] 粗框附近最近红点 {dmin:.0f}px ✓")
             # ★ 粗框过期：飞机在动，图像坐标会失效，过期后按纯 CV 排序
             if hint is not None and (now - hint_t[0]) > HINT_TTL_S:
                 print(f"  [VLM] 粗框已过期（>{HINT_TTL_S:.0f}s），改用纯 CV 排序")
@@ -1078,6 +1144,7 @@ def main():
                                       "width": W, "height": H,
                                       "calib": CALIB_DATE},
                            "marker_cm": MARKER_REAL_M * 100,
+                           "vlm": vlm_log or None,
                            "transitions": trans}
                     _now = datetime.now()
                     # ★ 带日期：原来只有时分秒，跨天会覆盖前一天的文件
@@ -1096,6 +1163,24 @@ def main():
                         print(f"  ★ 交接快照: {snap}")
                     except Exception as e:
                         print(f"  ⚠ 快照保存失败 {type(e).__name__}: {e}")
+
+            # ★ VLM 结果可能比人工确认晚到：做一次事后核对
+            if (vlm_state["done"] and not vlm_checked[0]
+                    and confirm_pos[0] is not None):
+                vlm_checked[0] = True
+                pk = vlm_state.get("pick")
+                if pk is not None:
+                    dx = math.hypot(pk["cx"] - confirm_pos[0][0],
+                                    pk["cy"] - confirm_pos[0][1])
+                    vlm_log.update({"pick_d_px": round(pk["d"], 1),
+                                    "pick_uv": [round(pk["cx"], 1),
+                                                round(pk["cy"], 1)],
+                                    "raw": (vlm_state.get("raw") or "")[:60],
+                                    "elapsed_s": round(vlm_state.get("dt") or 0, 1),
+                                    "dist_to_confirmed_px": round(dx, 1)})
+                    if dx > 60:
+                        print(f"  ⚠ VLM 选的是另一个候选（相距 {dx:.0f}px）。"
+                              f"以人工确认为准；若不对请重新点选")
 
             # ★ 区分"实测"和"预测"：
             #   实测 = 绿色十字；预测 = 橙色菱形 + PRED，并连一条线到最后实测点。
