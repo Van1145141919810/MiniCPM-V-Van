@@ -161,6 +161,30 @@ def dpix_at(dist_m):
     return _state["FX"] * MARKER_REAL_M / max(dist_m, 0.1)
 
 
+class _Tee:
+    """把 print 同时写到屏幕和日志文件。"""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for st in self.streams:
+            try:
+                st.write(data)
+            except Exception:
+                pass
+
+    def flush(self):
+        for st in self.streams:
+            try:
+                st.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
 def text(img, s, xy, scale=0.6, color=(235, 235, 235), thick=1):
     cv2.putText(img, s, xy, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick,
                 cv2.LINE_AA)
@@ -361,6 +385,10 @@ def rank_by_hint(cands, hint):
 # ═══════════════════════════════════════════════════════════════════
 #  主流程
 # ═══════════════════════════════════════════════════════════════════
+RUN_TAG = [""]          # 本次运行的标签，用于统一命名
+_ORIG_STDOUT = sys.stdout
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true")
@@ -486,7 +514,17 @@ def main():
         writer = cv2.VideoWriter(rec_path, cv2.VideoWriter_fourcc(*"mp4v"),
                                  10, (W, H))
         if writer.isOpened():
-            print(f"  ● 录像中 → {rec_path}")
+            # ★ 同时把控制台输出存成日志（VLM 原文、状态转移、每条指令都在里面）
+            RUN_TAG[0] = Path(rec_path).stem.replace("run_", "")
+            log_path = Path(rec_path).with_suffix(".log")
+            try:
+                _log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
+                sys.stdout = _Tee(_ORIG_STDOUT, _log_fh)
+                print(f"  ● 录像中 → {rec_path}")
+                print(f"  ● 日志   → {log_path}")
+            except Exception as e:
+                print(f"  ⚠ 日志文件打开失败 {type(e).__name__}，只输出到屏幕")
+                print(f"  ● 录像中 → {rec_path}")
         else:
             print(f"  ✗ 录像打不开 {rec_path}，继续但不录")
             writer = None
@@ -910,8 +948,10 @@ def main():
                                       "calib": CALIB_DATE},
                            "marker_cm": MARKER_REAL_M * 100,
                            "transitions": trans}
-                    out = ROOT / "eval" / "demo_out" / \
-                        f"handoff_{datetime.now():%H%M%S}.json"
+                    _now = datetime.now()
+                    # ★ 带日期：原来只有时分秒，跨天会覆盖前一天的文件
+                    _tag = RUN_TAG[0] or _now.strftime("%Y%m%d_%H%M%S")
+                    out = ROOT / "eval" / "demo_out" / f"handoff_{_tag}.json"
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_text(json.dumps(rec, ensure_ascii=False, indent=2),
                                    encoding="utf-8")
