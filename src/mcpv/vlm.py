@@ -31,7 +31,8 @@ def _encode_jpeg(bgr) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
-def ask_crop(bgr, prompt: str = C.VLM_PROMPT) -> Tuple[str, float]:
+def ask_crop(bgr, prompt: str = C.VLM_PROMPT,
+             timeout: float = None) -> Tuple[str, float]:
     """问一张裁剪图，返回 (回答, 耗时秒)。回答会截断成前 8 个字。"""
     payload = {
         "model": C.VLM_MODEL,

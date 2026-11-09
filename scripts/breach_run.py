@@ -94,7 +94,12 @@ LOSE_PAUSE_S = 15.0         # 丢 >15s 悬停等人
 
 # ── ⑧ VLM 语义指认 ─────────────────────────────────────────
 USE_VLM_HINT = True         # 起飞悬停时调一次，之后不再调
-VLM_TIMEOUT  = 60.0
+VLM_TIMEOUT  = 30.0        # 指认一次最多等 30 s（缩图后实测 2 s 就出）
+VLM_INPUT_W  = 960         # ★ 送模型前把图缩到这个宽度。
+                           #   1920x1080 直接送要 90 s（模型切块太多），960 宽只要 2.1 s。
+HINT_MAX_DIST = 260
+DISP_MAX_W   = 1280        # 显示窗口最大宽度。画面 1920 时缩到 1280，
+                           # 否则窗口超出屏幕、鼠标点击位置也会错。        # 最近的候选离 VLM 粗框超过这么多像素 → 认为 VLM 框错了，丢弃
 
 # ═══════════════════════════════════════════════════════════════════
 #  派生量（不要手改）
@@ -250,8 +255,14 @@ def vlm_hint(frame):
         return None
     prompt = ("Please provide the bounding box coordinate of the region "
               "this sentence describes: <ref>红色圆点</ref>")
+    # ★ 缩图：坐标是 0~1000 归一的，缩了不影响结果，但快 40 倍
+    h0, w0 = frame.shape[:2]
+    if w0 > VLM_INPUT_W:
+        sc = VLM_INPUT_W / float(w0)
+        frame = cv2.resize(frame, (VLM_INPUT_W, int(h0 * sc)),
+                           interpolation=cv2.INTER_AREA)
     try:
-        raw, _dt = ask_crop(frame, prompt)
+        raw, _dt = ask_crop(frame, prompt, timeout=VLM_TIMEOUT)
     except Exception as e:
         print(f"  ⚠ VLM 调不通：{type(e).__name__}（Ollama 起了吗？）")
         return None
@@ -270,10 +281,20 @@ def vlm_hint(frame):
     if not box:
         print(f"  ⚠ VLM 没给出可用框，原文：{(raw or '')[:60]}")
         return None
-    H, W = frame.shape[:2]
-    return {"cx": (box[0] + box[2]) / 2 / 1000.0 * W,
-            "cy": (box[1] + box[3]) / 2 / 1000.0 * H,
-            "raw": raw}
+    # 归一到 0~1000，再按**原始**尺寸换算（frame 可能已被缩小）
+    return {"cx": (box[0] + box[2]) / 2 / 1000.0 * w0,
+            "cy": (box[1] + box[3]) / 2 / 1000.0 * h0,
+            "box": box, "raw": raw}
+
+
+def _vlm_worker(frame, slot):
+    """后台线程里跑 VLM，结果写进 slot，绝不阻塞主循环。"""
+    try:
+        slot["hint"] = vlm_hint(frame)
+    except Exception as e:
+        print(f"  ⚠ VLM 线程异常 {type(e).__name__}")
+        slot["hint"] = None
+    slot["done"] = True
 
 
 def rank_by_hint(cands, hint):
@@ -301,6 +322,10 @@ def main():
     ap.add_argument("--marker-cm", type=float, default=0)
     ap.add_argument("--no-vlm", action="store_true")
     ap.add_argument("--record", default="")
+    ap.add_argument("--headless", action="store_true",
+                    help="不开窗口，跑 --seconds 秒后退出（用于验证主循环）")
+    ap.add_argument("--seconds", type=float, default=0,
+                    help="配合 --headless，跑多少秒")
     a = ap.parse_args()
 
     if a.marker_cm > 0:
@@ -360,7 +385,9 @@ def main():
     state = "ACQUIRE"
     cands, ranked, hint = [], [], None
     sel = {"cand": None}
-    vlm_done = False
+    vlm_state = {"done": False, "hint": None}
+    vlm_started = [False]
+    vlm_consumed = [False]
     manual = False
     last_sent = 0.0
     lost_s = 0.0
@@ -390,10 +417,13 @@ def main():
 
     print("\n操作：单击选候选 / 回车确认 / WASD RF QE 接管 / T 恢复 / "
           "空格急停 / X 退出 / L L 降落")
-    cv2.namedWindow("breach", cv2.WINDOW_AUTOSIZE)
+    if not a.headless:
+        cv2.namedWindow("breach", cv2.WINDOW_AUTOSIZE)
 
     def on_mouse(e, x, y, flags, param):
         if e == cv2.EVENT_LBUTTONDOWN and state in ("ACQUIRE", "PAUSE"):
+            sc = disp_scale[0]
+            x, y = x / sc, y / sc          # 窗口坐标 → 原图坐标
             for k, c in enumerate(show_cands):
                 bx, by, bw, bh = c["box"]
                 if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
@@ -401,7 +431,9 @@ def main():
                     print(f"  选中 d={c['d']:.1f}px ({c['cx']:.0f},{c['cy']:.0f})")
 
     show_cands = []
-    cv2.setMouseCallback("breach", on_mouse)
+    disp_scale = [1.0]
+    if not a.headless:
+        cv2.setMouseCallback("breach", on_mouse)
 
     if live:
         print("\n⚠ 真飞：确认螺旋桨已装、周围清空")
@@ -421,12 +453,14 @@ def main():
                 t_frame = time.time()
                 if f2 is not None:
                     frame = f2
-        if frame is None:
-            time.sleep(0.05)
+
+        # ★ 没有新帧时也必须 pump 一次 GUI，否则 Windows 判"未响应"。
+        if frame is None or (last_frame is not None and frame is last_frame):
+            if not a.headless:
+                cv2.waitKey(1)
+            time.sleep(0.01)
             continue
-        if last_frame is not None and frame is last_frame:
-            time.sleep(0.02)
-            continue
+
         now = time.time()
         dt = max(1e-3, min(1.0, now - last_frame_t))
         last_frame = frame
@@ -440,12 +474,35 @@ def main():
 
         # ── 状态机 ────────────────────────────────────
         if state == "ACQUIRE":
-            if use_vlm and not vlm_done:
-                hint = vlm_hint(frame)
-                vlm_done = True
+            # ★ VLM 必须放后台线程：一次生成要几秒到几十秒，
+            #   同步调用会让 imshow/waitKey 停住，窗口被判"未响应"（实测踩过）。
+            if use_vlm and not vlm_started[0] and cands:
+                vlm_started[0] = True
+                th = threading.Thread(target=_vlm_worker,
+                                      args=(frame.copy(), vlm_state),
+                                      daemon=True)
+                th.start()
+                print("  [VLM] 后台分析中（不阻塞画面）…")
+
+            if vlm_state["done"] and not vlm_consumed[0]:
+                vlm_consumed[0] = True
+                hint = vlm_state["hint"]
                 if hint:
                     print(f"  [VLM] 粗框 ({hint['cx']:.0f},{hint['cy']:.0f})")
                     print(f"        原文：{(hint.get('raw') or '')[:60]}")
+                else:
+                    print("  [VLM] 无结果，按纯 CV 排序")
+                # ★ VLM 会框错（实测 4 次里 3 次偏差 300+ px）。
+                #   若没有任何红色候选落在它附近，就当它没说。
+                #   这个校验只做一次（放在消费分支里），否则每帧都打印。
+                if hint is not None and cands:
+                    dmin = min(math.hypot(c["cx"] - hint["cx"],
+                                          c["cy"] - hint["cy"]) for c in cands)
+                    if dmin > HINT_MAX_DIST:
+                        print(f"  [VLM] 粗框附近 {dmin:.0f}px 内没有红点 → 丢弃")
+                        hint = None
+                    else:
+                        print(f"  [VLM] 粗框附近最近红点 {dmin:.0f}px ✓")
             ranked = rank_by_hint(cands, hint)
 
             for k, c in enumerate(show_cands):
@@ -551,21 +608,28 @@ def main():
                 "HANDOFF": (0, 140, 255), "PAUSE": (60, 60, 240),
                 "MANUAL": (60, 60, 240)}.get(state, (235, 235, 235))
         text(vis, f"STATE: {state}", (12, 30), 0.85, scol, 2)
-        text(vis, f"{W}x{H}  {fps_ema:.1f}fps  cand={len(cands)}"
-                  + ("  VLM" if hint else ""), (W - 320, 30), 0.55,
-             (200, 200, 200), 1)
+        vlm_tag = ("  VLM:分析中…" if (vlm_started[0] and not vlm_state["done"])
+                   else ("  VLM:已指认" if hint else ""))
+        text(vis, f"{W}x{H}  {fps_ema:.1f}fps  cand={len(cands)}" + vlm_tag,
+             (W - 420, 30), 0.55, (200, 200, 200), 1)
         if warn:
             text(vis, warn, (12, H - 148), 0.7, (60, 60, 240), 2)
         if trans and trans[-1]["to"] == "HANDOFF":
             text(vis, "HANDOFF DONE — 交给破窗模块", (12, H - 170), 0.8,
                  (0, 160, 255), 2)
 
-        cv2.imshow("breach", vis)
+        # ★ 显示缩放：窗口太大超出屏幕，鼠标点不准
+        sc = min(1.0, DISP_MAX_W / float(W))
+        disp_scale[0] = sc
+        show = vis if sc >= 0.999 else cv2.resize(
+            vis, (int(W * sc), int(H * sc)), interpolation=cv2.INTER_AREA)
+        if not a.headless:
+            cv2.imshow("breach", show)
         if writer:
             writer.write(vis)
 
         # ── 按键 ────────────────────────────────────
-        kb = cv2.waitKey(1) & 0xFF
+        kb = 255 if a.headless else (cv2.waitKey(1) & 0xFF)
         if kb in (ord("x"), 27):
             print("\n★ X：停发设定点，飞机保持悬停")
             if live:
@@ -609,6 +673,10 @@ def main():
             link.send_vel(0, 0, 0, 0)
             print("  ⏹ 急停")
 
+        if a.headless and a.seconds > 0 and (time.time() - t0) > a.seconds:
+            print(f"\n[headless] 跑满 {a.seconds}s，退出")
+            break
+
         # 到达 HANDOFF 后停住不动
         if state == "HANDOFF":
             if int(now * 2) % 2 == 0:
@@ -616,7 +684,8 @@ def main():
 
     if writer:
         writer.release()
-    cv2.destroyAllWindows()
+    if not a.headless:
+        cv2.destroyAllWindows()
     print("\n转移记录：")
     for r in trans:
         print(f"  {r['t']:6.1f}s  {r['from']:9s} -> {r['to']:9s}  {r['why']}")
