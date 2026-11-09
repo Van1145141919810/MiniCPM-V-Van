@@ -102,6 +102,16 @@ VLM_TIMEOUT  = 30.0        # 指认一次最多等 30 s（缩图后实测 2 s �
 VLM_INPUT_W  = 960         # ★ 送模型前把图缩到这个宽度。
                            #   1920x1080 直接送要 90 s（模型切块太多），960 宽只要 2.1 s。
 HINT_MAX_DIST = 260
+# ── 借自 S14 的安全与稳健性参数 ─────────────────────────
+FRAME_MAX_AGE_S = 0.50     # 视频帧超过这么旧就丢弃（S14: GATE_STATUS_MAX_AGE）
+ACQ_STABLE_N    = 8        # ACQUIRE 需要连续这么多帧位置稳定才允许确认
+ACQ_STABLE_PX   = 40.0     # "位置稳定"的判据：与上一帧中心差小于这个像素
+ENV_XY_MAX_M    = 65.0     # 水平硬围栏（相对起飞点）。我们任务要飞 50 m 外
+ENV_Z_MIN_M     = 0.30     # 高度下限（相对起飞点）
+ENV_Z_MAX_M     = 35.0     # 高度上限
+BATT_WARN_V     = 14.0     # 电压低于此告警（6S）
+SCAN_YAW_RATE   = 0.22     # 扫视偏航角速度 rad/s（≈12.6°/s）
+SCAN_DEG        = 30.0     # 扫视幅度（单边）
 CLICK_TOL_PX = 45          # 点击容差：单击点离候选中心多远仍算选中
 DISP_MAX_W   = 1280
 HINT_TTL_S   = 8.0         # ★ VLM 粗框的有效期。
@@ -190,6 +200,7 @@ class VideoStream:
         self.sock = socket.create_connection((host, port), timeout=5)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.latest = None
+        self.latest_t = 0.0
         self.count = 0
         self.alive = True
         self.dts = []
@@ -218,6 +229,7 @@ class VideoStream:
             img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
             if img is not None:
                 self.latest = img
+                self.latest_t = time.time()   # ★ 必须更新，帧时效判断靠它
                 self.count += 1
                 now = time.time()
                 self.dts.append(now - t_prev)
@@ -399,6 +411,9 @@ def main():
     hint_t = [0.0]
     miss = [0]            # 连续丢失帧数（去抖用）
     d_hist = []           # 最近几帧的 d_px（中位数滤波）
+    stab = [0, None]      # [连续稳定帧数, 上一帧最优候选中心]
+    origin = [None]       # 起飞点（第一次拿到的 pos），用于世界系围栏
+    scan = {"on": False, "t0": 0.0}   # G 键扫视
     manual_vel = [(0.0, 0.0, 0.0, 0.0)]
     manual_until = [0.0]
     manual = False
@@ -437,6 +452,9 @@ def main():
     def do_confirm():
         """确认当前选中的候选，初始化跟踪器并进入 TRACK。"""
         nonlocal manual          # ★ 必须声明：否则下面的 manual=False 只改局部变量
+        if stab[0] < ACQ_STABLE_N and state == "ACQUIRE":
+            print(f"  目标还不稳定（{stab[0]}/{ACQ_STABLE_N} 帧），再稳一下再确认")
+            return
         c0 = sel["cand"]
         if c0 is None:
             print("  还没选目标：先在画面上单击一下红点")
@@ -509,7 +527,15 @@ def main():
         print("  起飞已下发，等 10 秒…")
         time.sleep(10)
 
+    stale_n = 0
     while True:
+        now0 = time.time()
+        # ★ 退出判据放在最前面：任何 continue 都不能绕过它
+        #   （原来 --seconds 的判断在循环末尾，一旦某条 continue 常真，就会静默死循环）
+        if a.headless and a.seconds > 0 and (now0 - t0) > a.seconds:
+            print(f"\n[headless] 跑满 {a.seconds}s，退出")
+            break
+
         # ── 取帧 ─────────────────────────────────────
         if vs and vs.latest is not None:
             frame = vs.latest
@@ -521,6 +547,19 @@ def main():
                     frame = f2
 
         # ★ 没有新帧时也必须 pump 一次 GUI，否则 Windows 判"未响应"。
+        # ★ 帧时效（借自 S14 GATE_STATUS_MAX_AGE）：视频流卡住时不许拿旧帧做判断
+        age = (now0 - vs.latest_t) if (vs and vs.latest is not None) else 0.0
+        if age > FRAME_MAX_AGE_S:
+            stale_n += 1
+            if stale_n % 200 == 1:      # 别刷屏，约每 2 秒一条
+                print(f"  ⚠ 视频帧过期 {age:.2f}s（>{FRAME_MAX_AGE_S}s），跳过"
+                      f"  已连续 {stale_n} 帧")
+            if not a.headless:
+                cv2.waitKey(1)
+            time.sleep(0.01)
+            continue
+        stale_n = 0
+
         if frame is None or (last_frame is not None and frame is last_frame):
             if not a.headless:
                 cv2.waitKey(1)
@@ -566,9 +605,26 @@ def main():
 
         # ── 状态机 ────────────────────────────────────
         if state == "ACQUIRE":
+            # ★ 稳定帧计数（借自 S14 GATE_ACQ_MIN_N）：
+            #   不许一帧就定目标。最优候选与上一帧差 < ACQ_STABLE_PX 才算稳定。
+            if cands:
+                top = cands[0]
+                prev = stab[1]
+                if prev is not None and math.hypot(
+                        top["cx"] - prev[0], top["cy"] - prev[1]) < ACQ_STABLE_PX:
+                    stab[0] = min(ACQ_STABLE_N, stab[0] + 1)
+                else:
+                    stab[0] = 1
+                stab[1] = (top["cx"], top["cy"])
+            else:
+                stab[0] = 0
+                stab[1] = None
+            acq_ready = stab[0] >= ACQ_STABLE_N
+
             # ★ VLM 必须放后台线程：一次生成要几秒到几十秒，
             #   同步调用会让 imshow/waitKey 停住，窗口被判"未响应"（实测踩过）。
-            if use_vlm and not vlm_started[0] and cands:
+            #   而且等目标稳定后再送图：模糊/晃动帧会让 VLM 框错（实测 4 次错 3 次）。
+            if use_vlm and not vlm_started[0] and acq_ready:
                 vlm_started[0] = True
                 th = threading.Thread(target=_vlm_worker,
                                       args=(frame.copy(), vlm_state),
@@ -792,6 +848,10 @@ def main():
                 enter("ACQUIRE", "T：重新选目标（请重新单击红点）")
             else:
                 print("  （当前不是手动接管状态，T 无效）")
+        elif kb == ord("g") and state in ("ACQUIRE", "PAUSE"):
+            scan["on"] = True
+            scan["t0"] = now
+            print(f"  ★ G：开始 ±{SCAN_DEG:.0f}° 慢扫（找不到红点时用）")
         elif kb == 32:
             if live:
                 link.send_vel(0, 0, 0, 0)
@@ -800,6 +860,49 @@ def main():
         if a.headless and a.seconds > 0 and (time.time() - t0) > a.seconds:
             print(f"\n[headless] 跑满 {a.seconds}s，退出")
             break
+
+        # ══ 世界系安全包络（借自 S14：水平半径 + 高度带，相对起飞点）══
+        st = link.status
+        if st and st.get("pos"):
+            p_now = st["pos"]
+            if origin[0] is None:
+                origin[0] = tuple(p_now)
+            ox, oy, oz = origin[0]
+            r_xy = math.hypot(p_now[0] - ox, p_now[1] - oy)
+            dz = p_now[2] - oz
+            if r_xy > ENV_XY_MAX_M:
+                warn = f"ENVELOPE 水平 {r_xy:.1f}m > {ENV_XY_MAX_M:.0f}m"
+                if live:
+                    link.send_vel(0, 0, 0, 0)
+            elif not (ENV_Z_MIN_M <= dz <= ENV_Z_MAX_M):
+                warn = f"ENVELOPE 高度 {dz:+.1f}m 超出 [{ENV_Z_MIN_M:.1f}, {ENV_Z_MAX_M:.1f}]"
+                if live:
+                    link.send_vel(0, 0, 0, 0)
+            if st.get("volt") and st["volt"] < BATT_WARN_V:
+                warn = (warn + "  " if warn else "") + \
+                    f"电量低 {st['volt']:.1f}V"
+
+        # ══ G 键扫视（借自 S14 的 ±30° 慢扫）═══════════════════
+        if scan["on"]:
+            el_s = now - scan["t0"]
+            span = math.radians(SCAN_DEG) / SCAN_YAW_RATE   # 单边耗时
+            # 相位: 0→+span 正转, span→3span 反转, 3span→4span 回中
+            if el_s < span:
+                yr_s = +SCAN_YAW_RATE
+            elif el_s < 3 * span:
+                yr_s = -SCAN_YAW_RATE
+            elif el_s < 4 * span:
+                yr_s = +SCAN_YAW_RATE
+            else:
+                scan["on"] = False
+                yr_s = 0.0
+                print("  扫视结束")
+            if scan["on"]:
+                if live and now - last_sent > 0.1:
+                    last_sent = now
+                    link.send_vel(0, 0, 0, yr_s)
+                text(vis, f"SCAN ±{SCAN_DEG:.0f}°  {el_s:.1f}s",
+                     (12, H - 200), 0.8, (60, 200, 255), 2)
 
         # ══ 手动速度统一发送（与状态无关）══════════════════════
         #   任何状态下按 WASD/RF/QE 都能持续飞，0.45 s latch 模拟"按住"。
