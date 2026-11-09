@@ -98,6 +98,7 @@ VLM_TIMEOUT  = 30.0        # 指认一次最多等 30 s（缩图后实测 2 s �
 VLM_INPUT_W  = 960         # ★ 送模型前把图缩到这个宽度。
                            #   1920x1080 直接送要 90 s（模型切块太多），960 宽只要 2.1 s。
 HINT_MAX_DIST = 260
+CLICK_TOL_PX = 45          # 点击容差：单击点离候选中心多远仍算选中
 DISP_MAX_W   = 1280
 HINT_TTL_S   = 8.0         # ★ VLM 粗框的有效期。
                            #   粗框是**图像里的固定坐标**，飞机一动就失效；
@@ -451,19 +452,31 @@ def main():
         sc = disp_scale[0]
         x, y = x / sc, y / sc          # 窗口坐标 → 原图坐标
 
+        pool = cands if cands else show_cands   # ★ 用实时候选，不用旧列表
         hit = None
-        for c in show_cands:           # 先按"点在框内"找
+        for c in pool:                 # 先按"点在框内"找
             bx, by, bw, bh = c["box"]
             if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
                 hit = c
                 break
-        if hit is None and show_cands:  # ★ 容错：取离点击最近的候选（60 px 内）
-            near = min(show_cands, key=lambda q: math.hypot(q["cx"] - x,
-                                                            q["cy"] - y))
-            if math.hypot(near["cx"] - x, near["cy"] - y) <= 60:
-                hit = near
+        if hit is None and pool:       # 容错：取离点击最近的候选
+            order = sorted(pool, key=lambda q: math.hypot(q["cx"] - x,
+                                                          q["cy"] - y))
+            d0 = math.hypot(order[0]["cx"] - x, order[0]["cy"] - y)
+            if d0 <= CLICK_TOL_PX:
+                hit = order[0]
+                if len(order) > 1:
+                    d1 = math.hypot(order[1]["cx"] - x, order[1]["cy"] - y)
+                    if d1 - d0 < 30:      # 两个都挺近 → 容易选错，提醒一下
+                        print(f"  ⚠ 两个候选都在附近（{d0:.0f}px / {d1:.0f}px），"
+                              f"取了更近的 {order[0]['d']:.1f}px 那个；"
+                              f"要选另一个请点得更准")
+            else:
+                print(f"  没选中：最近的候选在 {d0:.0f}px 外"
+                      f"（容差 {CLICK_TOL_PX:.0f}px），请点到红点上")
+                return
         if hit is None:
-            print("  点击位置 60px 内没有候选（红点没检出？）")
+            print(f"  点击位置附近没有候选（当前检出 {len(pool)} 个）")
             return
 
         sel["cand"] = hit
@@ -510,9 +523,34 @@ def main():
         fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt) if fps_ema else 1.0 / dt
 
         cands = detect_reds(frame)
-        show_cands = [c for _, c in ranked][:6] if ranked else cands[:6]
 
         vis = frame.copy()
+
+        # ══ 排序与候选绘制：**任何状态都做** ══
+        #   原来这段只在 ACQUIRE 分支里，导致进入 PAUSE（丢失 15 s）后
+        #   既不画框、ranked 也不更新，鼠标只能命中几秒前的旧坐标，
+        #   表现为"点了没反应 / 60px 内没有候选"（实测踩过）。
+        if state != "HANDOFF":
+            ranked = rank_by_hint(cands, hint)
+            show_cands = [c for _, c in ranked][:6]
+            for k, c in enumerate(show_cands):
+                col = (80, 240, 90) if c is sel["cand"] else (
+                    (60, 220, 255) if k == 0 else (150, 170, 190))
+                x, y, w, h = c["box"]
+                pad = max(6, int(c["d"] * 0.6))
+                cv2.rectangle(vis, (x - pad, y - pad),
+                              (x + w + pad, y + h + pad), col, 2)
+                dist_m = (_state["F"] * MARKER_REAL_M / c["d"]
+                          if c["d"] > 0 else 0.0)
+                text(vis, f"{k+1}: {c['d']:.0f}px {dist_m:.1f}m",
+                     (x - pad, y - pad - 8), 0.6, col, 2)
+            if show_cands and state == "ACQUIRE":
+                b = show_cands[0]
+                dm = (_state["F"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
+                text(vis, f"BEST  {b['d']:.1f} px   ~{dm:.1f} m   "
+                          f"(handoff {D_HANDOFF_PX:.0f} px = "
+                          f"{HANDOFF_DIST_M:.1f} m)",
+                     (12, H - 120), 0.75, (120, 230, 120), 2)
 
         # ── 状态机 ────────────────────────────────────
         if state == "ACQUIRE":
@@ -551,21 +589,6 @@ def main():
             if hint is not None and (now - hint_t[0]) > HINT_TTL_S:
                 print(f"  [VLM] 粗框已过期（>{HINT_TTL_S:.0f}s），改用纯 CV 排序")
                 hint = None
-            ranked = rank_by_hint(cands, hint)
-
-            for k, c in enumerate(show_cands):
-                col = (80, 240, 90) if c is sel["cand"] else (
-                    (60, 220, 255) if k == 0 else (150, 170, 190))
-                x, y, w, h = c["box"]
-                pad = max(6, int(c["d"] * 0.6))
-                cv2.rectangle(vis, (x - pad, y - pad), (x + w + pad, y + h + pad),
-                              col, 2)
-                # ★ 标注像素直径 + 估算距离：举着飞机走近时可以直观看到数字在变
-                dist_m = (_state["F"] * MARKER_REAL_M / c["d"]
-                          if c["d"] > 0 else 0.0)
-                text(vis, f"{k+1}: {c['d']:.0f}px {dist_m:.1f}m",
-                     (x - pad, y - pad - 8), 0.6, col, 2)
-
             if show_cands:
                 b = show_cands[0]
                 dm = (_state["F"] * MARKER_REAL_M / b["d"]) if b["d"] > 0 else 0
@@ -728,6 +751,11 @@ def main():
         if a.headless and a.seconds > 0 and (time.time() - t0) > a.seconds:
             print(f"\n[headless] 跑满 {a.seconds}s，退出")
             break
+
+        # PAUSE：保持原地悬停（不动设定点会掉，见 README 红线 3）
+        if state == "PAUSE" and live and now - last_sent > 0.2:
+            last_sent = now
+            link.send_vel(0, 0, 0, 0)
 
         # 到达 HANDOFF 后停住不动
         if state == "HANDOFF":
