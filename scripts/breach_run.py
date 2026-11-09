@@ -98,7 +98,10 @@ VLM_TIMEOUT  = 30.0        # 指认一次最多等 30 s（缩图后实测 2 s �
 VLM_INPUT_W  = 960         # ★ 送模型前把图缩到这个宽度。
                            #   1920x1080 直接送要 90 s（模型切块太多），960 宽只要 2.1 s。
 HINT_MAX_DIST = 260
-DISP_MAX_W   = 1280        # 显示窗口最大宽度。画面 1920 时缩到 1280，
+DISP_MAX_W   = 1280
+HINT_TTL_S   = 8.0         # ★ VLM 粗框的有效期。
+                           #   粗框是**图像里的固定坐标**，飞机一动就失效；
+                           #   过期后按纯 CV 排序，避免被过时提示带偏。        # 显示窗口最大宽度。画面 1920 时缩到 1280，
                            # 否则窗口超出屏幕、鼠标点击位置也会错。        # 最近的候选离 VLM 粗框超过这么多像素 → 认为 VLM 框错了，丢弃
 
 # ═══════════════════════════════════════════════════════════════════
@@ -388,6 +391,7 @@ def main():
     vlm_state = {"done": False, "hint": None}
     vlm_started = [False]
     vlm_consumed = [False]
+    hint_t = [0.0]
     manual = False
     last_sent = 0.0
     last_print = [0.0]
@@ -496,6 +500,8 @@ def main():
                 # ★ VLM 会框错（实测 4 次里 3 次偏差 300+ px）。
                 #   若没有任何红色候选落在它附近，就当它没说。
                 #   这个校验只做一次（放在消费分支里），否则每帧都打印。
+                if hint is not None:
+                    hint_t[0] = now
                 if hint is not None and cands:
                     dmin = min(math.hypot(c["cx"] - hint["cx"],
                                           c["cy"] - hint["cy"]) for c in cands)
@@ -504,6 +510,10 @@ def main():
                         hint = None
                     else:
                         print(f"  [VLM] 粗框附近最近红点 {dmin:.0f}px ✓")
+            # ★ 粗框过期：飞机在动，图像坐标会失效，过期后按纯 CV 排序
+            if hint is not None and (now - hint_t[0]) > HINT_TTL_S:
+                print(f"  [VLM] 粗框已过期（>{HINT_TTL_S:.0f}s），改用纯 CV 排序")
+                hint = None
             ranked = rank_by_hint(cands, hint)
 
             for k, c in enumerate(show_cands):
