@@ -91,7 +91,10 @@ TRK_PAD_GROW  = 20.0
 LOSE_SLOW1_S = 1.0          # 丢 >1s 减速到 50%
 LOSE_SLOW2_S = 3.0          # 丢 >3s 减速到 20%
 LOSE_PAUSE_S = 15.0         # 丢 >15s 悬停等人
-LOST_DEBOUNCE = 3           # ★ 连续丢这么多帧才判"真丢"（一帧失败只当抖动）
+LOST_DEBOUNCE = 3           # 连续丢这么多帧才算真丢
+GOOD_DEBOUNCE = 3           # ★ 连续成功这么多帧才认为"真的回来了"
+                            #   原来成功 1 帧就退出 RECAPTURE，而进入要丢 3 帧，
+                            #   形成"丢3→好1→丢3"的 4 帧循环，日志刷屏（现场实测）           # ★ 连续丢这么多帧才判"真丢"（一帧失败只当抖动）
 D_SMOOTH_N    = 5           # ★ d_px 中位数滤波窗口（抑制单帧跳变）
 D_GATE_MIN    = 18.0        # 就近取候选的门限下限（px）
 D_GATE_RATIO  = 0.9         # 门限 = max(D_GATE_MIN, 0.9×上次直径)，防止串到旁边小目标
@@ -341,7 +344,9 @@ def main():
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--marker-cm", type=float, default=0)
     ap.add_argument("--no-vlm", action="store_true")
-    ap.add_argument("--record", default="")
+    ap.add_argument("--record", default="",
+                    help="录像输出路径；不给就自动生成带时间戳的文件")
+    ap.add_argument("--no-record", action="store_true", help="不录像")
     ap.add_argument("--headless", action="store_true",
                     help="不开窗口，跑 --seconds 秒后退出（用于验证主循环）")
     ap.add_argument("--seconds", type=float, default=0,
@@ -410,6 +415,7 @@ def main():
     vlm_consumed = [False]
     hint_t = [0.0]
     miss = [0]            # 连续丢失帧数（去抖用）
+    good_n = [0]          # 连续成功帧数（退出重捕获的去抖）
     d_hist = []           # 最近几帧的 d_px（中位数滤波）
     stab = [0, None]      # [连续稳定帧数, 上一帧最优候选中心]
     origin = [None]       # 起飞点（第一次拿到的 pos），用于世界系围栏
@@ -430,9 +436,20 @@ def main():
     land_t = [0.0]
     t_track = [0.0]
 
-    if a.record:
-        writer = cv2.VideoWriter(a.record, cv2.VideoWriter_fourcc(*"mp4v"),
+    # ★ 默认录像：给上级看成果时不能忘记录
+    rec_path = None
+    if not a.no_record:
+        rec_path = a.record or str(
+            ROOT / "eval" / "demo_out" / f"run_{datetime.now():%Y%m%d_%H%M%S}.mp4")
+        Path(rec_path).parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(rec_path, cv2.VideoWriter_fourcc(*"mp4v"),
                                  10, (W, H))
+        if writer.isOpened():
+            print(f"  ● 录像中 → {rec_path}")
+        else:
+            print(f"  ✗ 录像打不开 {rec_path}，继续但不录")
+            writer = None
+            rec_path = None
     else:
         writer = None
 
@@ -471,6 +488,7 @@ def main():
         t_track[0] = time.time()
         manual = False                   # ★ 新目标：退出手动接管
         miss[0] = 0                      # ★ 清丢失计数
+        good_n[0] = 0
         d_hist.clear()                   # ★ 清上一次的尺度历史
         d_hist.append(float(c0["d"]))
         enter("TRACK", f"人工确认 d={c0['d']:.1f}px")
@@ -672,6 +690,7 @@ def main():
                 frame, dt, d_est=(d_hist[-1] if d_hist else None))
             if ok:
                 miss[0] = 0
+                good_n[0] += 1
                 lost_s = 0.0
                 # ★ 取 d_px：门限随目标大小自适应。
                 #   固定 40 px 会把旁边 12 px 的红绿灯也算进来，
@@ -689,10 +708,11 @@ def main():
                     d_hist.append(d_new)
                     d_hist[:] = d_hist[-D_SMOOTH_N:]
                 d_now = float(np.median(d_hist)) if d_hist else 0.0
-                if state == "RECAPTURE":
-                    enter("APPROACH", f"重捕获 score={score:.2f}")
+                if state == "RECAPTURE" and good_n[0] >= GOOD_DEBOUNCE:
+                    enter("APPROACH", f"重捕获 score={score:.2f} 连续{good_n[0]}帧")
             else:
                 miss[0] += 1
+                good_n[0] = 0
                 cen = trk.predict(frame, dt)
                 lost_s = trk.lost_s
                 # ★ 丢了也沿用已平滑的尺度，不要清 0，否则距离会跳
@@ -773,6 +793,12 @@ def main():
                     out.write_text(json.dumps(rec, ensure_ascii=False, indent=2),
                                    encoding="utf-8")
                     print(f"  ★ 已交接，JSON: {out}")
+                    snap = out.with_suffix(".jpg")
+                    try:
+                        cv2.imwrite(str(snap), vis)
+                        print(f"  ★ 交接快照: {snap}")
+                    except Exception:
+                        pass
 
             # 画跟踪框
             if cen:
@@ -930,6 +956,8 @@ def main():
         writer.release()
     if not a.headless:
         cv2.destroyAllWindows()
+    if rec_path:
+        print(f"\n录像已保存: {rec_path}")
     print("\n转移记录：")
     for r in trans:
         print(f"  {r['t']:6.1f}s  {r['from']:9s} -> {r['to']:9s}  {r['why']}")
