@@ -918,10 +918,13 @@ def main():
                     print(f"  ★ 已交接，JSON: {out}")
                     snap = out.with_suffix(".jpg")
                     try:
-                        cv2.imwrite(str(snap), vis)
+                        # ★ 必须用 imwrite_unicode：cv2.imwrite 遇到中文路径
+                        #   会**静默失败**（本次现场就丢了交接快照）
+                        from mcpv.cv import imwrite_unicode
+                        imwrite_unicode(snap, vis, quality=95)
                         print(f"  ★ 交接快照: {snap}")
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"  ⚠ 快照保存失败 {type(e).__name__}: {e}")
 
             # 画跟踪框
             if cen:
