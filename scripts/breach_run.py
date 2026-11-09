@@ -106,7 +106,15 @@ LOSE_SLOW2_S = 3.0          # 丢 >3s 减速到 20%
 LOSE_PAUSE_S = 15.0         # 丢 >15s 悬停等人
 LOST_DEBOUNCE = 3           # 连续丢这么多帧才算真丢
 GOOD_DEBOUNCE = 3
-REACQ_PAPER_MIN = 0.55      # ★ 检测兜底重锁：候选的白纸分下限
+# ★ 重锁判据用"尺寸一致性"而不是白纸分：
+#   红圆直接贴在窗户玻璃上（外面没有白纸）时白纸分只有 0.3 左右，
+#   用白纸分当门槛会一直拒绝重锁。而目标不会在零点几秒内变大 2 倍，
+#   尺寸才是物理上可靠的连续性约束。
+REACQ_SIZE_LO = 0.55        # 候选直径 / 上次中位直径 的下限
+REACQ_SIZE_HI = 1.80        #                                    上限
+REACQ_D_MIN_PX = 4.5        # ★ 绝对下限：20 cm 红点在 50 m 是 6.3 px，
+                            #   4.5 px 已对应 70 m，超出任务范围，
+                            #   更小的都是误检噪点（回放里锁到过 3.2px/98m 的斑点）
 REACQ_RADIUS_PX = 280.0     # 离最后实测位置多远以内才允许重锁（防止锁到别的红物）
 REACQ_STABLE_N  = 3         # 连续几帧稳定才重锁           # ★ 连续成功这么多帧才认为"真的回来了"
                             #   原来成功 1 帧就退出 RECAPTURE，而进入要丢 3 帧，
@@ -954,12 +962,26 @@ def main():
                 if (state == "RECAPTURE" and cands
                         and getattr(trk, "last_good", None) is not None):
                     lg = trk.last_good
-                    pool2 = [c for c in cands
-                             if c.get("paper", 0) >= REACQ_PAPER_MIN
-                             and math.hypot(c["cx"] - lg[0],
-                                            c["cy"] - lg[1]) <= REACQ_RADIUS_PX]
+                    # 位置：离最后实测点不能太远
+                    # 尺寸：和最近几帧的中位直径接近（防止锁到别的红物体）
+                    dref = float(np.median(d_hist)) if d_hist else None
+                    pool2 = []
+                    for c in cands:
+                        if math.hypot(c["cx"] - lg[0],
+                                      c["cy"] - lg[1]) > REACQ_RADIUS_PX:
+                            continue
+                        if c["d"] < REACQ_D_MIN_PX:
+                            continue          # 太小，不可能是 20 cm 目标
+                        if dref is not None and not (
+                                REACQ_SIZE_LO * dref <= c["d"]
+                                <= REACQ_SIZE_HI * dref):
+                            continue
+                        pool2.append(c)
                     if pool2:
-                        best2 = max(pool2, key=lambda c: c["paper"])
+                        # 多个都合格时，优先白纸分高的（有白纸当然更好），
+                        # 但**不要求**有白纸
+                        best2 = max(pool2, key=lambda c: (
+                            c.get("paper", 0.0), c["fill"]))
                         if (reacq["c"] is not None
                                 and math.hypot(best2["cx"] - reacq["c"][0],
                                                best2["cy"] - reacq["c"][1]) < 25):

@@ -88,9 +88,12 @@ def detect_reds(bgr, max_cand=8):
         s_paper = (min(1.0, max(0.0, (ring_v - 110.0) / 90.0)) * 0.6
                    + min(1.0, max(0.0, (90.0 - ring_s) / 70.0)) * 0.4)
 
-        score = (0.50 * s_paper
-                 + 0.30 * min(1.0, (fill - FILL_MIN) / (0.785 - FILL_MIN))
-                 + 0.20 * min(1.0, d / 40.0))
+        # 权重调整：白纸分只是"场景加分"，圆度和尺寸才是红圆本身的性质。
+        # 实测粉色墙的白纸分 0.72 比玻璃上真红点的 0.35 还高，
+        # 所以不能让它主导排序。
+        score = (0.40 * s_paper
+                 + 0.38 * min(1.0, (fill - FILL_MIN) / (0.785 - FILL_MIN))
+                 + 0.22 * min(1.0, d / 40.0))
         out.append({"cx": float(cen[i][0]), "cy": float(cen[i][1]),
                     "d": d, "area": a, "fill": fill, "ar": ar,
                     "ring_v": ring_v, "ring_s": ring_s, "paper": s_paper,
