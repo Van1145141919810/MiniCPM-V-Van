@@ -105,7 +105,10 @@ LOSE_SLOW1_S = 1.0          # 丢 >1s 减速到 50%
 LOSE_SLOW2_S = 3.0          # 丢 >3s 减速到 20%
 LOSE_PAUSE_S = 15.0         # 丢 >15s 悬停等人
 LOST_DEBOUNCE = 3           # 连续丢这么多帧才算真丢
-GOOD_DEBOUNCE = 3           # ★ 连续成功这么多帧才认为"真的回来了"
+GOOD_DEBOUNCE = 3
+REACQ_PAPER_MIN = 0.55      # ★ 检测兜底重锁：候选的白纸分下限
+REACQ_RADIUS_PX = 280.0     # 离最后实测位置多远以内才允许重锁（防止锁到别的红物）
+REACQ_STABLE_N  = 3         # 连续几帧稳定才重锁           # ★ 连续成功这么多帧才认为"真的回来了"
                             #   原来成功 1 帧就退出 RECAPTURE，而进入要丢 3 帧，
                             #   形成"丢3→好1→丢3"的 4 帧循环，日志刷屏（现场实测）           # ★ 连续丢这么多帧才判"真丢"（一帧失败只当抖动）
 D_SMOOTH_N    = 5           # ★ d_px 中位数滤波窗口（抑制单帧跳变）
@@ -294,6 +297,47 @@ class VideoStream:
         return 1.0 / m if m > 0 else 0.0
 
 
+class ReplayStream:
+    """把录像文件当成实时视频源（离线复盘用）。
+
+    接口和 VideoStream 一致：latest / latest_t / fps / count / alive。
+    内部线程按文件真实帧率喂帧，跑完停在最后一帧（不循环，避免误判"又看到了"）。
+    """
+
+    def __init__(self, path, loop=False):
+        self.path = str(path)
+        self.cap = cv2.VideoCapture(self.path)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"打不开录像 {path}")
+        self.file_fps = self.cap.get(cv2.CAP_PROP_FPS) or 10.0
+        self.total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.loop = loop
+        self.latest = None
+        self.latest_t = 0.0
+        self.count = 0
+        self.alive = True
+        self._dt = 1.0 / self.file_fps
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while self.alive and self.count < self.total:
+            ok, fr = self.cap.read()
+            if not ok:
+                if self.loop:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                self.alive = False
+                return
+            self.latest = fr
+            self.latest_t = time.time()
+            self.count += 1
+            time.sleep(self._dt)
+
+    @property
+    def fps(self):
+        return self.file_fps
+
+
 def pull_frame_once():
     """兜底：scp 拉一张（1.5 s/帧，只在视频流连不上时用）。"""
     local = Path.home() / "AppData/Local/Temp" / "breach_frame.jpg"
@@ -398,6 +442,10 @@ def main():
     ap.add_argument("--record", default="",
                     help="录像输出路径；不给就自动生成带时间戳的文件")
     ap.add_argument("--no-record", action="store_true", help="不录像")
+    ap.add_argument("--auto", action="store_true",
+                    help="自动锁定稳定的头号候选（离线回放/回归测试用）")
+    ap.add_argument("--replay", default="",
+                    help="用录像文件当视频源（离线复盘，不连飞机）")
     ap.add_argument("--headless", action="store_true",
                     help="不开窗口，跑 --seconds 秒后退出（用于验证主循环）")
     ap.add_argument("--seconds", type=float, default=0,
@@ -422,7 +470,7 @@ def main():
         live = input("选 1 或 2: ").strip() == "1"
     print(f"模式: {'★ 真飞' if live else 'dryrun'}")
 
-    if "OK" not in _ssh(["echo OK"]).stdout:
+    if not a.replay and "OK" not in _ssh(["echo OK"]).stdout:
         print("✗ 连不上飞机")
         return 1
 
@@ -434,11 +482,23 @@ def main():
             while v.latest is None and time.time() - t_stream < wait:
                 time.sleep(0.1)
             return v if v.latest is not None else None
-        except Exception as e:
-            print(f"  ✗ 视频流连不上：{e}")
+        except Exception as exc:
+            print(f"  ✗ 视频流连不上：{exc}")
             return None
 
-    vs = _try_stream()
+    if a.replay:
+        # ★ 离线回放：不连飞机、不启推流
+        print(f"  回放模式：{a.replay}")
+        vs = ReplayStream(a.replay)
+        t0r = time.time()
+        while vs.latest is None and time.time() - t0r < 10:
+            time.sleep(0.05)
+        if vs.latest is None:
+            print("  ✗ 录像读不出帧")
+            return 1
+        print(f"  录像 {vs.total} 帧 @ {vs.file_fps:.1f} fps")
+    else:
+        vs = _try_stream()
     if vs is None:
         # ★ 飞机重启后 /tmp 被清空，grabd/vstream 都不在了 —— 自动拉起
         print("  机上推流没起，自动启动（hd 模式）…")
@@ -489,6 +549,7 @@ def main():
     origin = [None]       # 起飞点（第一次拿到的 pos），用于世界系围栏
     scan = {"on": False, "t0": 0.0}   # G 键扫视
     blind = {"pix": None, "t0": 0.0, "hit_n": 0}   # 盲进
+    reacq = {"n": 0, "c": None}    # 检测兜底重锁的稳定计数
     manual_vel = [(0.0, 0.0, 0.0, 0.0)]
     manual_until = [0.0]
     manual = False
@@ -782,6 +843,13 @@ def main():
                 text(vis, "已选中 → 按回车确认", (12, H - 92), 0.7,
                      (60, 220, 255), 2)
 
+            # ★ --auto：稳定后自动锁定头号候选（无人值守的离线回放用）
+            if a.auto and acq_ready and show_cands:
+                sel["cand"] = show_cands[0]
+                print(f"  [auto] 自动锁定 d={show_cands[0]['d']:.1f}px "
+                      f"白纸分{show_cands[0]['paper']:.2f}")
+                do_confirm()
+
         elif state == "BLIND":
             # ★ 盲进：不知道距离，只按固定慢速往前飞，同时盯住点选的那块纹理。
             ok, cen, score = trk.update(frame, dt, d_est=None)
@@ -845,6 +913,7 @@ def main():
         elif state in ("TRACK", "APPROACH", "RECAPTURE"):
             ok, cen, score = trk.update(
                 frame, dt, d_est=(d_hist[-1] if d_hist else None))
+            measured = ok          # ★ True=实测  False=预测
             if ok:
                 miss[0] = 0
                 good_n[0] += 1
@@ -879,6 +948,46 @@ def main():
                 #   来回抖了十几次，全是噪声。
                 if miss[0] >= LOST_DEBOUNCE and state in ("APPROACH", "TRACK"):
                     enter("RECAPTURE", f"连续丢 {miss[0]} 帧")
+                # ★ 检测兜底重锁：模板配不上时，用检测结果把目标找回来。
+                #   现场录像里 RECAPTURE 占了 19.7%、PAUSE 又占 19.7%，
+                #   而检测器其实每帧都检得到红点 —— 白白在找目标。
+                if (state == "RECAPTURE" and cands
+                        and getattr(trk, "last_good", None) is not None):
+                    lg = trk.last_good
+                    pool2 = [c for c in cands
+                             if c.get("paper", 0) >= REACQ_PAPER_MIN
+                             and math.hypot(c["cx"] - lg[0],
+                                            c["cy"] - lg[1]) <= REACQ_RADIUS_PX]
+                    if pool2:
+                        best2 = max(pool2, key=lambda c: c["paper"])
+                        if (reacq["c"] is not None
+                                and math.hypot(best2["cx"] - reacq["c"][0],
+                                               best2["cy"] - reacq["c"][1]) < 25):
+                            reacq["n"] += 1
+                        else:
+                            reacq["n"] = 1
+                        reacq["c"] = (best2["cx"], best2["cy"])
+                        if reacq["n"] >= REACQ_STABLE_N:
+                            d0 = float(best2["d"])
+                            trk.init(frame, (best2["cx"], best2["cy"]),
+                                     half_size=max(10, int(d0 * 1.1)), d_px=d0)
+                            t_track[0] = time.time()
+                            miss[0] = 0
+                            good_n[0] = 0
+                            d_hist.clear()
+                            d_hist.append(d0)
+                            reacq["n"] = 0
+                            reacq["c"] = None
+                            if live:
+                                link.send_vel(0, 0, 0, 0)
+                            enter("APPROACH",
+                                  f"检测兜底重锁 d={d0:.1f}px "
+                                  f"白纸分{best2['paper']:.2f} "
+                                  f"≈{_state['FX']*MARKER_REAL_M/d0:.1f}m")
+                    else:
+                        reacq["n"] = 0
+                        reacq["c"] = None
+
                 if lost_s > LOSE_PAUSE_S:
                     enter("PAUSE", f"丢失 {lost_s:.1f}s，悬停等人")
                     if live:
@@ -966,10 +1075,24 @@ def main():
                     except Exception as e:
                         print(f"  ⚠ 快照保存失败 {type(e).__name__}: {e}")
 
-            # 画跟踪框
+            # ★ 区分"实测"和"预测"：
+            #   实测 = 绿色十字；预测 = 橙色菱形 + PRED，并连一条线到最后实测点。
+            #   现场录像里预测位置飘到墙上、离真实红点 250 px，操作者以为是跟踪错了。
             if cen:
-                cv2.drawMarker(vis, (int(cen[0]), int(cen[1])),
-                               (80, 240, 90), cv2.MARKER_CROSS, 24, 2)
+                gx, gy = int(cen[0]), int(cen[1])
+                if measured:
+                    cv2.drawMarker(vis, (gx, gy), (80, 240, 90),
+                                   cv2.MARKER_CROSS, 24, 2)
+                else:
+                    cv2.drawMarker(vis, (gx, gy), (0, 165, 255),
+                                   cv2.MARKER_DIAMOND, 26, 2)
+                    text(vis, "PRED", (gx - 20, gy - 20), 0.55, (0, 165, 255), 2)
+                    lg = getattr(trk, "last_good", None)
+                    if lg is not None:
+                        cv2.line(vis, (int(lg[0]), int(lg[1])), (gx, gy),
+                                 (0, 165, 255), 1, cv2.LINE_AA)
+                        cv2.circle(vis, (int(lg[0]), int(lg[1])), 10,
+                                   (120, 120, 120), 1, cv2.LINE_AA)
 
         # ── 顶部状态 ────────────────────────────────
         cv2.rectangle(vis, (0, 0), (W, 42), (28, 28, 28), -1)
@@ -979,6 +1102,14 @@ def main():
                 "MANUAL": (60, 60, 240), "BLIND": (60, 200, 255),
                 "SCAN": (60, 200, 255)}.get(state, (235, 235, 235))
         text(vis, f"STATE: {state}", (12, 30), 0.85, scol, 2)
+        if state in ("TRACK", "APPROACH", "RECAPTURE"):
+            try:
+                tag2 = "实测" if measured else "预测(光流外推)"
+            except NameError:
+                tag2 = ""
+            if tag2:
+                col2 = (80, 240, 90) if tag2 == "实测" else (0, 165, 255)
+                text(vis, tag2, (250, 30), 0.75, col2, 2)
         vlm_tag = ("  VLM:分析中…" if (vlm_started[0] and not vlm_state["done"])
                    else ("  VLM:已指认" if hint else ""))
         text(vis, f"{W}x{H}  {fps_ema:.1f}fps  cand={len(cands)}"

@@ -62,6 +62,11 @@ class TemplateTracker:
         self.pad_grow = pad_grow
         self.max_pad = max_pad
         self.decay = decay
+        # ★ 预测位置相对"最后一次成功匹配点"的最大漂移。
+        #   不限的话，丢失时靠光流一帧帧外推，会跑到画面另一头：
+        #   现场录像里十字飘到墙上、离真实红点 250 px（实测）。
+        self.max_drift = 120.0
+        self.last_good = None
         self.tmpl = None
         self.tmpl_off = (0, 0)
         self.centre = None
@@ -132,6 +137,7 @@ class TemplateTracker:
         self._n = 0
         self._last_upd = None
         self.flow = (0.0, 0.0)
+        self.last_good = self.centre
         self._grab_template(frame)
         self._refresh_features(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
 
@@ -143,8 +149,16 @@ class TemplateTracker:
         k = self.decay ** max(0.0, self.lost_s)
         self.flow = (-dx * k, -dy * k)
         if self.centre:
-            self.centre = (self.centre[0] + self.flow[0],
-                           self.centre[1] + self.flow[1])
+            nx = self.centre[0] + self.flow[0]
+            ny = self.centre[1] + self.flow[1]
+            if self.last_good is not None:
+                dx, dy = nx - self.last_good[0], ny - self.last_good[1]
+                dd = (dx * dx + dy * dy) ** 0.5
+                if dd > self.max_drift:      # ★ 钳在实测点附近
+                    k = self.max_drift / dd
+                    nx = self.last_good[0] + dx * k
+                    ny = self.last_good[1] + dy * k
+            self.centre = (nx, ny)
         self._n += 1
         if self._n % self.REFEATURE_EVERY == 0:
             self._refresh_features(gray)
@@ -219,6 +233,7 @@ class TemplateTracker:
                     'cen': cen}
         if ok:
             self.centre = (float(cen[0]), float(cen[1]))
+            self.last_good = self.centre      # ★ 记录最后一次"实测"位置
             self.lost_s = 0.0
             if self._n % self.REFEATURE_EVERY == 0:
                 self._refresh_features(gray)
