@@ -1,0 +1,636 @@
+# -*- coding: utf-8 -*-
+"""breach_run.py —— 真机版：红点跟踪 → 接近 → 交接（破窗前置）
+
+═══════════════════════════════════════════════════════════════════
+和 demo_fly.py 的区别
+───────────────────────────────────────────────────────────────────
+demo_fly.py  是"拍一帧 → 点选 → 发一步位移"的**点击式**demo。
+本脚本是**连续跟踪**：一个窗口、一个画面源、一路跟到底，不再切模式。
+
+═══════════════════════════════════════════════════════════════════
+流程
+───────────────────────────────────────────────────────────────────
+  ACQUIRE  CV 扫红色候选（可叠加一次 VLM 语义指认做排序）
+     ↓  人：单击选中 → 回车确认
+  TRACK    模板 NCC 跟踪器初始化（含周围纹理）
+     ↓
+  APPROACH 每帧：模板匹配 + 背景光流校正 → 算 d_px → 算距离
+           按刹车预测调速 → 发速度指令给飞机
+     ↓  d_px 达到交接阈值
+  HANDOFF  停住、输出交接 JSON（给文豪）
+
+  异常：丢失 → 光流外推继续飞（减速），找回来就继续
+        人按 WASD 立即接管；松手按 T 恢复
+        距离 < 硬底线 → 强制刹车并轻退（防撞墙）
+
+═══════════════════════════════════════════════════════════════════
+画面源（只有一种，不再切模式）
+───────────────────────────────────────────────────────────────────
+优先 TCP vstream（机上 vstream.py 推，~10 fps）；
+连不上时退回 scp 拉单帧（1.5 s/帧，很慢，只作兜底）。
+启动时会把**实际分辨率**打印出来——这是我们最需要知道的数。
+"""
+import argparse
+import json
+import math
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from mcpv.cv import imread_unicode                         # noqa: E402
+from mcpv.tracker_core import TemplateTracker              # noqa: E402
+
+# ═══════════════════════════════════════════════════════════════════
+#  可调参数（集中在这里；后续调参只改这一块）
+# ═══════════════════════════════════════════════════════════════════
+
+# ── ① 飞机与通信 ─────────────────────────────────────────────
+DRONE     = "visbot@192.168.2.20"
+DRONE_IP  = "192.168.2.20"
+PORT      = 8850            # UDP 控制
+VIDEO_PORT = 8890           # TCP 视频流
+SSH_KEY   = str(Path.home() / ".ssh" / "dsh_drone")
+
+# ── ② 相机与目标 ────────────────────────────────────────────
+F_PX_1920 = 1566.1          # 焦距（像素）@1920 宽；换分辨率自动换算
+MARKER_REAL_M = 0.26        # ★ 红圆实际直径：A3=0.26，A4=0.20
+
+# ── ③ 交接与安全距离（米，自动换像素）───────────────────────
+HANDOFF_DIST_M    = 6.5     # 到这个距离停住、交接
+HARD_FLOOR_DIST_M = 3.0     # ★ 硬底线：小于它强制刹车+轻退（防撞墙）
+
+# ── ④ 速度与刹车 ───────────────────────────────────────────
+V_MAX_MS  = 2.5             # 接近段最大速度（真机先保守，测通再放）
+V_MIN_MS  = 0.8
+A_DEC_MS2 = 2.0             # 减速度（用于刹车预测）
+
+# ── ⑤ 横向/垂直控制增益（把目标拉到画面中心）───────────────
+K_YAW  = 1.2                # 偏航速率增益（rad/s per rad 误差）
+K_UP   = 1.5                # 垂直速度增益（m/s per 归一化误差）
+MAX_YAW = 0.6               # 偏航速率上限（rad/s）
+MAX_UP  = 0.8               # 垂直速度上限（m/s）
+
+# ── ⑥ 跟踪器 ───────────────────────────────────────────────
+TRK_MIN_SCORE = 0.35
+TRK_MIN_RED   = 0.15
+TRK_CTX_SCALE = 1.6
+TRK_PAD_BASE  = 40
+TRK_PAD_GROW  = 20.0
+
+# ── ⑦ 丢失处理 ─────────────────────────────────────────────
+LOSE_SLOW1_S = 1.0          # 丢 >1s 减速到 50%
+LOSE_SLOW2_S = 3.0          # 丢 >3s 减速到 20%
+LOSE_PAUSE_S = 15.0         # 丢 >15s 悬停等人
+
+# ── ⑧ VLM 语义指认 ─────────────────────────────────────────
+USE_VLM_HINT = True         # 起飞悬停时调一次，之后不再调
+VLM_TIMEOUT  = 60.0
+
+# ═══════════════════════════════════════════════════════════════════
+#  派生量（不要手改）
+# ═══════════════════════════════════════════════════════════════════
+_state = {"F": F_PX_1920, "W": 1920}
+
+
+def set_frame_size(w):
+    """拿到第一帧后调用：按实际宽度换算焦距与像素阈值。"""
+    _state["W"] = w
+    _state["F"] = F_PX_1920 * w / 1920.0
+
+
+def dpix_at(dist_m):
+    return _state["F"] * MARKER_REAL_M / max(dist_m, 0.1)
+
+
+def text(img, s, xy, scale=0.6, color=(235, 235, 235), thick=1):
+    cv2.putText(img, s, xy, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick,
+                cv2.LINE_AA)
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  通信
+# ═══════════════════════════════════════════════════════════════════
+def _ssh(args, timeout=25):
+    return subprocess.run(["ssh", "-i", SSH_KEY,
+                           "-o", "StrictHostKeyChecking=no",
+                           "-o", "ConnectTimeout=8", DRONE] + args,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def _scp_from(remote, local, timeout=25):
+    return subprocess.run(["scp", "-i", SSH_KEY,
+                           "-o", "StrictHostKeyChecking=no",
+                           f"{DRONE}:{remote}", str(local)],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+class Link:
+    """UDP 双向：发指令、收状态。"""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.status = None
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.rx.bind(("0.0.0.0", PORT + 1))
+        self.rx.settimeout(0.5)
+        self._seq = 0
+        threading.Thread(target=self._rx_loop, daemon=True).start()
+
+    def _rx_loop(self):
+        while True:
+            try:
+                data, _ = self.rx.recvfrom(2048)
+                self.status = json.loads(data.decode())
+            except Exception:
+                continue
+
+    def send(self, **kw):
+        self._seq = max(self._seq + 1, int(time.time() * 1000))
+        kw["seq"] = self._seq
+        try:
+            self.sock.sendto(json.dumps(kw).encode(), (DRONE_IP, PORT))
+            return True
+        except Exception as e:
+            print(f"  ✗ UDP 发送失败 {e}")
+            return False
+
+    def send_vel(self, vbx, vby, vz, yr):
+        return self.send(type="vel", vbx=float(vbx), vby=float(vby),
+                         vz=float(vz), yr=float(yr))
+
+
+class VideoStream:
+    """TCP 长连接收帧（机上 vstream.py 推）。"""
+
+    def __init__(self, host=DRONE_IP, port=VIDEO_PORT):
+        self.sock = socket.create_connection((host, port), timeout=5)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.latest = None
+        self.count = 0
+        self.alive = True
+        self.dts = []
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _recv(self, n):
+        buf = b""
+        while len(buf) < n:
+            b = self.sock.recv(n - len(buf))
+            if not b:
+                raise ConnectionError("closed")
+            buf += b
+        return buf
+
+    def _loop(self):
+        t_prev = time.time()
+        while self.alive:
+            try:
+                ln = struct.unpack(">I", self._recv(4))[0]
+                if ln > 8_000_000:
+                    raise ConnectionError("bad len")
+                data = self._recv(ln)
+            except Exception:
+                self.alive = False
+                return
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                self.latest = img
+                self.count += 1
+                now = time.time()
+                self.dts.append(now - t_prev)
+                self.dts = self.dts[-30:]
+                t_prev = now
+
+    @property
+    def fps(self):
+        if len(self.dts) < 3:
+            return 0.0
+        m = sum(self.dts) / len(self.dts)
+        return 1.0 / m if m > 0 else 0.0
+
+
+def pull_frame_once():
+    """兜底：scp 拉一张（1.5 s/帧，只在视频流连不上时用）。"""
+    local = Path.home() / "AppData/Local/Temp" / "breach_frame.jpg"
+    r = _scp_from("~/cpmvbyhuang/frame.jpg", local)
+    if r.returncode != 0 or not local.exists():
+        return None
+    return imread_unicode(local)
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  候选检测与 VLM 指认
+# ═══════════════════════════════════════════════════════════════════
+def detect_reds(bgr, min_area=4):
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    m = cv2.bitwise_or(
+        cv2.inRange(hsv, (0, 70, 40), (14, 255, 255)),
+        cv2.inRange(hsv, (166, 70, 40), (180, 255, 255)))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(m, 8)
+    out = []
+    for i in range(1, n):
+        a = int(st[i][4])
+        if a < min_area:
+            continue
+        x, y, w, h = st[i][0], st[i][1], st[i][2], st[i][3]
+        out.append({"cx": float(cen[i][0]), "cy": float(cen[i][1]),
+                    "d": 2 * math.sqrt(a / math.pi), "area": a,
+                    "box": (int(x), int(y), int(w), int(h))})
+    out.sort(key=lambda c: -c["d"])
+    return out
+
+
+def vlm_hint(frame):
+    """调用一次 VLM：返回粗框中心与描述。失败返回 None。"""
+    try:
+        from mcpv.vlm import ask_crop
+    except Exception as e:
+        print(f"  ⚠ 导入 VLM 失败：{type(e).__name__}")
+        return None
+    prompt = ("Please provide the bounding box coordinate of the region "
+              "this sentence describes: <ref>红色圆点</ref>")
+    try:
+        raw, _dt = ask_crop(frame, prompt)
+    except Exception as e:
+        print(f"  ⚠ VLM 调不通：{type(e).__name__}（Ollama 起了吗？）")
+        return None
+
+    import re
+    box = None
+    m = re.search(r"<box>\s*([\d\s,]+?)\s*</box>", raw or "")
+    if m:
+        n = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        if len(n) >= 4:
+            box = n[:4]
+    if box is None:
+        runs = [int(x) for x in re.findall(r"\d+", raw or "")]
+        if len(runs) >= 4 and all(0 <= v <= 1000 for v in runs[-4:]):
+            box = runs[-4:]
+    if not box:
+        print(f"  ⚠ VLM 没给出可用框，原文：{(raw or '')[:60]}")
+        return None
+    H, W = frame.shape[:2]
+    return {"cx": (box[0] + box[2]) / 2 / 1000.0 * W,
+            "cy": (box[1] + box[3]) / 2 / 1000.0 * H,
+            "raw": raw}
+
+
+def rank_by_hint(cands, hint):
+    if not cands:
+        return []
+    if hint is None:
+        return [(0.0, c) for c in cands]
+    dmax = max(1e-6, max(math.hypot(c["cx"] - hint["cx"], c["cy"] - hint["cy"])
+                        for c in cands))
+    out = []
+    for c in cands:
+        d = math.hypot(c["cx"] - hint["cx"], c["cy"] - hint["cy"])
+        out.append((0.85 * (1 - d / dmax) + 0.15 * min(1.0, c["d"] / 30.0), c))
+    out.sort(key=lambda x: -x[0])
+    return out
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  主流程
+# ═══════════════════════════════════════════════════════════════════
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--marker-cm", type=float, default=0)
+    ap.add_argument("--no-vlm", action="store_true")
+    ap.add_argument("--record", default="")
+    a = ap.parse_args()
+
+    if a.marker_cm > 0:
+        global MARKER_REAL_M
+        MARKER_REAL_M = a.marker_cm / 100.0
+    use_vlm = USE_VLM_HINT and not a.no_vlm
+
+    print("=" * 64)
+    print("  破窗前置：红点跟踪 → 接近 → 交接")
+    print("    1 = 真飞（螺旋桨已装、场地清空）")
+    print("    2 = dryrun（只算指令、不发给飞机）")
+    print("=" * 64)
+    if a.live:
+        live = True
+    elif a.dry:
+        live = False
+    else:
+        live = input("选 1 或 2: ").strip() == "1"
+    print(f"模式: {'★ 真飞' if live else 'dryrun'}")
+
+    if "OK" not in _ssh(["echo OK"]).stdout:
+        print("✗ 连不上飞机")
+        return 1
+
+    # 起视频流
+    vs = None
+    try:
+        vs = VideoStream()
+        t0 = time.time()
+        while vs.latest is None and time.time() - t0 < 8:
+            time.sleep(0.1)
+    except Exception as e:
+        print(f"  ✗ 视频流连不上：{e}")
+
+    frame = vs.latest if (vs and vs.latest is not None) else pull_frame_once()
+    if frame is None:
+        print("✗ 拿不到画面")
+        return 1
+    H, W = frame.shape[:2]
+    set_frame_size(W)
+    D_HANDOFF_PX = dpix_at(HANDOFF_DIST_M)
+    D_FLOOR_PX = dpix_at(HARD_FLOOR_DIST_M)
+    print(f"画面 {W}x{H}   等效焦距 {_state['F']:.0f}   "
+          f"红圆 {MARKER_REAL_M*100:.0f} cm")
+    print(f"  交接 {HANDOFF_DIST_M:.1f} m → d_px {D_HANDOFF_PX:.1f}   "
+          f"硬底线 {HARD_FLOOR_DIST_M:.1f} m → d_px {D_FLOOR_PX:.1f}")
+    if vs:
+        time.sleep(0.6)
+        print(f"  视频流 {vs.fps:.1f} fps")
+
+    link = Link()
+    trk = TemplateTracker(ctx_scale=TRK_CTX_SCALE, base_pad=TRK_PAD_BASE,
+                          pad_grow=TRK_PAD_GROW)
+    trk.MIN_SCORE = TRK_MIN_SCORE
+    trk.MIN_RED_RATIO = TRK_MIN_RED
+
+    state = "ACQUIRE"
+    cands, ranked, hint = [], [], None
+    sel = {"cand": None}
+    vlm_done = False
+    manual = False
+    last_sent = 0.0
+    lost_s = 0.0
+    warn = ""
+    trans = []
+    t0 = time.time()
+    last_frame = None
+    fps_ema = 0.0
+    t_frame = time.time()
+    last_frame_t = time.time()
+    land_t = [0.0]
+    t_track = [0.0]
+
+    if a.record:
+        writer = cv2.VideoWriter(a.record, cv2.VideoWriter_fourcc(*"mp4v"),
+                                 10, (W, H))
+    else:
+        writer = None
+
+    def enter(ns, why=""):
+        nonlocal state
+        if ns != state:
+            trans.append({"t": round(time.time() - t0, 1), "from": state,
+                          "to": ns, "why": why})
+            print(f"  [{time.time()-t0:5.1f}s] {state:9s} -> {ns:9s}  {why}")
+            state = ns
+
+    print("\n操作：单击选候选 / 回车确认 / WASD RF QE 接管 / T 恢复 / "
+          "空格急停 / X 退出 / L L 降落")
+    cv2.namedWindow("breach", cv2.WINDOW_AUTOSIZE)
+
+    def on_mouse(e, x, y, flags, param):
+        if e == cv2.EVENT_LBUTTONDOWN and state in ("ACQUIRE", "PAUSE"):
+            for k, c in enumerate(show_cands):
+                bx, by, bw, bh = c["box"]
+                if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
+                    sel["cand"] = c
+                    print(f"  选中 d={c['d']:.1f}px ({c['cx']:.0f},{c['cy']:.0f})")
+
+    show_cands = []
+    cv2.setMouseCallback("breach", on_mouse)
+
+    if live:
+        print("\n⚠ 真飞：确认螺旋桨已装、周围清空")
+        if input("输入 YES 继续: ").strip() != "YES":
+            return 0
+        link.send(type="takeoff", z=1.5)
+        print("  起飞已下发，等 10 秒…")
+        time.sleep(10)
+
+    while True:
+        # ── 取帧 ─────────────────────────────────────
+        if vs and vs.latest is not None:
+            frame = vs.latest
+        else:
+            if time.time() - t_frame > 1.6:
+                f2 = pull_frame_once()
+                t_frame = time.time()
+                if f2 is not None:
+                    frame = f2
+        if frame is None:
+            time.sleep(0.05)
+            continue
+        if last_frame is not None and frame is last_frame:
+            time.sleep(0.02)
+            continue
+        now = time.time()
+        dt = max(1e-3, min(1.0, now - last_frame_t))
+        last_frame = frame
+        last_frame_t = now
+        fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt) if fps_ema else 1.0 / dt
+
+        cands = detect_reds(frame)
+        show_cands = [c for _, c in ranked][:6] if ranked else cands[:6]
+
+        vis = frame.copy()
+
+        # ── 状态机 ────────────────────────────────────
+        if state == "ACQUIRE":
+            if use_vlm and not vlm_done:
+                hint = vlm_hint(frame)
+                vlm_done = True
+                if hint:
+                    print(f"  [VLM] 粗框 ({hint['cx']:.0f},{hint['cy']:.0f})")
+                    print(f"        原文：{(hint.get('raw') or '')[:60]}")
+            ranked = rank_by_hint(cands, hint)
+
+            for k, c in enumerate(show_cands):
+                col = (80, 240, 90) if c is sel["cand"] else (
+                    (60, 220, 255) if k == 0 else (150, 170, 190))
+                x, y, w, h = c["box"]
+                cv2.rectangle(vis, (x - 4, y - 4), (x + w + 4, y + h + 4), col, 2)
+                text(vis, f"{k+1}", (x - 2, y - 8), 0.55, col, 2)
+
+            if sel["cand"] is not None:
+                text(vis, "PRESS ENTER TO CONFIRM", (12, H - 96), 0.7,
+                     (60, 220, 255), 2)
+
+        elif state in ("TRACK", "APPROACH", "RECAPTURE"):
+            ok, cen, score = trk.update(frame, dt, d_est=None)
+            if ok:
+                near = min(cands, key=lambda c: math.hypot(
+                    c["cx"] - cen[0], c["cy"] - cen[1])) if cands else None
+                d_now = near["d"] if (near and math.hypot(
+                    near["cx"] - cen[0], near["cy"] - cen[1]) < 40) else 0.0
+                lost_s = 0.0
+                if state == "RECAPTURE":
+                    enter("APPROACH", f"重捕获 score={score:.2f}")
+            else:
+                cen = trk.predict(frame, dt)
+                lost_s = trk.lost_s
+                d_now = 0.0
+                if lost_s > 0.3 and state == "APPROACH":
+                    enter("RECAPTURE", f"丢失 {lost_s:.1f}s，光流外推")
+                if lost_s > LOSE_PAUSE_S:
+                    enter("PAUSE", f"丢失 {lost_s:.1f}s，悬停等人")
+                    link.send_vel(0, 0, 0, 0)
+
+            if state == "TRACK" and score >= TRK_MIN_SCORE:
+                if t_track[0] == 0.0:
+                    t_track[0] = now
+                elif now - t_track[0] > 0.8:
+                    enter("APPROACH", "跟踪稳定")
+
+            if state in ("APPROACH", "RECAPTURE") and d_now > 0:
+                dist_m = _state["F"] * MARKER_REAL_M / d_now
+                # 刹车允许速度
+                v_allow = math.sqrt(max(0.0, 2 * A_DEC_MS2 *
+                                       (dist_m - HANDOFF_DIST_M)))
+                if lost_s > LOSE_SLOW2_S:
+                    v_allow *= 0.2
+                elif lost_s > LOSE_SLOW1_S:
+                    v_allow *= 0.5
+                if manual:
+                    v_allow = 0.0
+                v_fwd = max(V_MIN_MS if dist_m > HANDOFF_DIST_M * 1.05 else 0.0,
+                            min(V_MAX_MS, v_allow))
+
+                # 把目标拉到画面中心：偏航 + 垂直
+                cx_img, cy_img = W / 2.0, H / 2.0
+                ex = (cen[0] - cx_img) / _state["F"]
+                ey = (cen[1] - cy_img) / _state["F"]
+                yr = max(-MAX_YAW, min(MAX_YAW, -K_YAW * ex))
+                vz = max(-MAX_UP, min(MAX_UP, -K_UP * ey))
+
+                # 硬底线：太近就停 + 轻退
+                if d_now >= D_FLOOR_PX:
+                    v_fwd = -V_MIN_MS * 0.6
+                    warn = f"TOO CLOSE  d_px={d_now:.0f}"
+
+                if now - last_sent > 0.1:
+                    last_sent = now
+                    if live:
+                        link.send_vel(v_fwd, 0.0, vz, yr)
+                    if int(now * 2) % 4 == 0:
+                        print(f"    cmd fwd={v_fwd:.2f} vz={vz:.2f} yr={yr:.2f} "
+                              f"d_px={d_now:.1f} dist={dist_m:.1f}")
+
+                text(vis, f"{d_now:.1f}px  {dist_m:.1f}m  v={v_fwd:.1f}",
+                     (12, H - 120), 0.65, (120, 230, 120), 2)
+
+                if d_now >= D_HANDOFF_PX:
+                    link.send_vel(0, 0, 0, 0)
+                    enter("HANDOFF", f"d_px={d_now:.1f} >= {D_HANDOFF_PX:.1f}")
+                    rec = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                           "state": "HANDOFF",
+                           "target": {"u": cen[0], "v": cen[1], "d_px": d_now,
+                                      "dist_est_m": dist_m},
+                           "camera": {"fx": _state["F"], "width": W, "height": H},
+                           "marker_cm": MARKER_REAL_M * 100,
+                           "transitions": trans}
+                    out = ROOT / "eval" / "demo_out" / \
+                        f"handoff_{datetime.now():%H%M%S}.json"
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(json.dumps(rec, ensure_ascii=False, indent=2),
+                                   encoding="utf-8")
+                    print(f"  ★ 已交接，JSON: {out}")
+
+            # 画跟踪框
+            if cen:
+                cv2.drawMarker(vis, (int(cen[0]), int(cen[1])),
+                               (80, 240, 90), cv2.MARKER_CROSS, 24, 2)
+
+        # ── 顶部状态 ────────────────────────────────
+        cv2.rectangle(vis, (0, 0), (W, 42), (28, 28, 28), -1)
+        scol = {"ACQUIRE": (60, 220, 255), "TRACK": (80, 240, 90),
+                "APPROACH": (80, 240, 90), "RECAPTURE": (60, 200, 255),
+                "HANDOFF": (0, 140, 255), "PAUSE": (60, 60, 240),
+                "MANUAL": (60, 60, 240)}.get(state, (235, 235, 235))
+        text(vis, f"STATE: {state}", (12, 30), 0.85, scol, 2)
+        text(vis, f"{W}x{H}  {fps_ema:.1f}fps  cand={len(cands)}"
+                  + ("  VLM" if hint else ""), (W - 320, 30), 0.55,
+             (200, 200, 200), 1)
+        if warn:
+            text(vis, warn, (12, H - 148), 0.7, (60, 60, 240), 2)
+        if trans and trans[-1]["to"] == "HANDOFF":
+            text(vis, "HANDOFF DONE — 交给破窗模块", (12, H - 170), 0.8,
+                 (0, 160, 255), 2)
+
+        cv2.imshow("breach", vis)
+        if writer:
+            writer.write(vis)
+
+        # ── 按键 ────────────────────────────────────
+        kb = cv2.waitKey(1) & 0xFF
+        if kb in (ord("x"), 27):
+            print("\n★ X：停发设定点，飞机保持悬停")
+            if live:
+                link.send(type="exit")
+            break
+        elif kb == ord("l"):
+            if now - land_t[0] < 3.0:
+                print("★ L 确认：降落")
+                if live:
+                    link.send(type="land")
+                break
+            land_t[0] = now
+            print("  再按一次 L 确认降落（3 秒内）")
+        elif kb in (13, 10) and state in ("ACQUIRE", "PAUSE") and sel["cand"]:
+            c0 = sel["cand"]
+            # 用当前帧重新对齐一次（选中到确认之间目标会动）
+            if cands:
+                near = min(cands, key=lambda q: math.hypot(
+                    q["cx"] - c0["cx"], q["cy"] - c0["cy"]))
+                if math.hypot(near["cx"] - c0["cx"],
+                              near["cy"] - c0["cy"]) < 40:
+                    c0 = near
+            trk.init(frame, (c0["cx"], c0["cy"]),
+                     half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
+            t_track[0] = time.time()
+            enter("TRACK", "人工确认")
+        elif kb in (ord("w"), ord("a"), ord("s"), ord("d"),
+                    ord("r"), ord("f"), ord("q"), ord("e")):
+            manual = True
+            enter("MANUAL", "人接管")
+            VEL = {ord("w"): (0.5, 0, 0, 0), ord("s"): (-0.5, 0, 0, 0),
+                   ord("a"): (0, 0.5, 0, 0), ord("d"): (0, -0.5, 0, 0),
+                   ord("r"): (0, 0, 0.4, 0), ord("f"): (0, 0, -0.4, 0),
+                   ord("q"): (0, 0, 0, 0.5), ord("e"): (0, 0, 0, -0.5)}
+            if live:
+                link.send_vel(*VEL[kb])
+        elif kb == ord("t") and state == "MANUAL":
+            manual = False
+            enter("APPROACH", "T 恢复")
+        elif kb == 32:
+            link.send_vel(0, 0, 0, 0)
+            print("  ⏹ 急停")
+
+        # 到达 HANDOFF 后停住不动
+        if state == "HANDOFF":
+            if int(now * 2) % 2 == 0:
+                link.send_vel(0, 0, 0, 0)
+
+    if writer:
+        writer.release()
+    cv2.destroyAllWindows()
+    print("\n转移记录：")
+    for r in trans:
+        print(f"  {r['t']:6.1f}s  {r['from']:9s} -> {r['to']:9s}  {r['why']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
