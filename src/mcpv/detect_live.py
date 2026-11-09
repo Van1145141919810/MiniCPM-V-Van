@@ -25,8 +25,10 @@ import cv2
 import numpy as np
 
 # ── 可调参数 ────────────────────────────────────────────────
-S_MIN = 140          # 饱和度下限（窗帘 47~59，红圆 150+）
-V_MIN = 80           # 亮度下限
+S_MIN = 115          # 饱和度下限。实测：窗帘 47~59、粉色墙 73、
+                     # 玻璃门上被强光洗过的红点 S 只有 135
+                     # —— 原来设 140 正好把它卡掉（现场漏检的真因）。
+V_MIN = 60           # 亮度下限（强光下红点 V 很高，但背光时也不该太严）
 H_LO, H_HI = 12, 166  # 红色在 HSV 里是 [0,12] ∪ [166,180]
 AREA_MIN = 15        # 最小连通域面积（px）
 FILL_MIN = 0.55      # 圆度下限
@@ -34,9 +36,19 @@ AR_MIN, AR_MAX = 0.65, 1.55   # 长宽比范围
 MERGE_GAP = 3        # 形态学闭运算核（把反光打断的圆缝合）
 
 # ── 第二路：红度检测（对又小又淡的红点更稳）──────────────────
-RD_MIN = 45          # R - max(G,B) 下限。褐色窗帘实测只有 7 左右，红点 >100
+RD_MIN = 50          # R - max(G,B) 下限。
+                     # 实测：地面 13、树干 36、粉色墙 59~70、真实红点 88。
+                     # 单靠它分不开墙和红点（59 vs 88 有重叠），
+                     # 真正起作用的是下面的饱和度门。
+RD_S_MIN = 90        # ★ 真正的判别门。阈值扫描（同一帧逐像素）：
+                     #     R-G>=45,S>=70 → 红点 106 px / 墙面 2872 px（全错）
+                     #     R-G>=50,S>=90 → 红点  71 px / 墙面    0 px ✓
+                     #   墙面 S 只有 73，红点 S 135。
 RD_AREA_MIN = 6      # 比 HSV 路更小也收（远距离红点只有几十像素）
 RD_FILL_MIN = 0.42   # 小目标被 JPEG 糊成不规则块，圆度放宽
+AREA_MAX = 20000     # 单个目标面积上限（≈直径 160 px）。
+                     # 硬底线 3 m 时红点才 104 px（面积 8500），留足余量；
+                     # 超过这个面积的多半是墙面/招牌（现场 295 px 那块就是墙）
 RD_DEDUP_PX = 12.0   # 与 HSV 路候选中心距离小于此视为同一个
 
 
@@ -56,7 +68,7 @@ def detect_reds(bgr, max_cand=8):
     out = []
     for i in range(1, n):
         a = int(st[i][4])
-        if a < AREA_MIN:
+        if a < AREA_MIN or a > AREA_MAX:
             continue
         x, y, w, h = (int(st[i][0]), int(st[i][1]),
                       int(st[i][2]), int(st[i][3]))
@@ -87,7 +99,7 @@ def detect_reds(bgr, max_cand=8):
     try:
         b, g, r = (bgr[:, :, i].astype(np.int16) for i in range(3))
         rd = r - np.maximum(g, b)
-        m2 = (rd >= RD_MIN) & (r >= 60)
+        m2 = (rd >= RD_MIN) & (r >= 60) & (hsv[:, :, 1] >= RD_S_MIN)
         m2 = (m2.astype(np.uint8)) * 255
         m2 = cv2.morphologyEx(m2, cv2.MORPH_CLOSE,
                               np.ones((MERGE_GAP, MERGE_GAP), np.uint8))
@@ -97,7 +109,7 @@ def detect_reds(bgr, max_cand=8):
 
     for i in range(1, n2):
         a = int(st2[i][4])
-        if a < RD_AREA_MIN:
+        if a < RD_AREA_MIN or a > AREA_MAX:
             continue
         x, y, w, h = (int(st2[i][0]), int(st2[i][1]),
                       int(st2[i][2]), int(st2[i][3]))
