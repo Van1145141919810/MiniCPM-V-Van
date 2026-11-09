@@ -425,15 +425,52 @@ def main():
     if not a.headless:
         cv2.namedWindow("breach", cv2.WINDOW_AUTOSIZE)
 
+    def do_confirm():
+        """确认当前选中的候选，初始化跟踪器并进入 TRACK。"""
+        c0 = sel["cand"]
+        if c0 is None:
+            print("  还没选目标：先在画面上单击一下红点")
+            return
+        # 用当前帧重新对齐一次（选中到确认之间目标会动）
+        if cands:
+            near = min(cands, key=lambda q: math.hypot(
+                q["cx"] - c0["cx"], q["cy"] - c0["cy"]))
+            if math.hypot(near["cx"] - c0["cx"],
+                          near["cy"] - c0["cy"]) < 40:
+                c0 = near
+        trk.init(frame, (c0["cx"], c0["cy"]),
+                 half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
+        t_track[0] = time.time()
+        enter("TRACK", f"人工确认 d={c0['d']:.1f}px")
+
     def on_mouse(e, x, y, flags, param):
-        if e == cv2.EVENT_LBUTTONDOWN and state in ("ACQUIRE", "PAUSE"):
-            sc = disp_scale[0]
-            x, y = x / sc, y / sc          # 窗口坐标 → 原图坐标
-            for k, c in enumerate(show_cands):
-                bx, by, bw, bh = c["box"]
-                if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
-                    sel["cand"] = c
-                    print(f"  选中 d={c['d']:.1f}px ({c['cx']:.0f},{c['cy']:.0f})")
+        if state not in ("ACQUIRE", "PAUSE"):
+            return
+        if e not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
+            return
+        sc = disp_scale[0]
+        x, y = x / sc, y / sc          # 窗口坐标 → 原图坐标
+
+        hit = None
+        for c in show_cands:           # 先按"点在框内"找
+            bx, by, bw, bh = c["box"]
+            if bx - 10 <= x <= bx + bw + 10 and by - 10 <= y <= by + bh + 10:
+                hit = c
+                break
+        if hit is None and show_cands:  # ★ 容错：取离点击最近的候选（60 px 内）
+            near = min(show_cands, key=lambda q: math.hypot(q["cx"] - x,
+                                                            q["cy"] - y))
+            if math.hypot(near["cx"] - x, near["cy"] - y) <= 60:
+                hit = near
+        if hit is None:
+            print("  点击位置 60px 内没有候选（红点没检出？）")
+            return
+
+        sel["cand"] = hit
+        print(f"  选中 d={hit['d']:.1f}px ({hit['cx']:.0f},{hit['cy']:.0f})")
+        if e == cv2.EVENT_LBUTTONDBLCLK:   # 双击直接确认
+            print("  双击 → 直接确认")
+            do_confirm()
 
     show_cands = []
     disp_scale = [1.0]
@@ -536,7 +573,7 @@ def main():
                           f"(handoff {D_HANDOFF_PX:.0f} px = {HANDOFF_DIST_M:.1f} m)",
                      (12, H - 120), 0.75, (120, 230, 120), 2)
             if sel["cand"] is not None:
-                text(vis, "PRESS ENTER TO CONFIRM", (12, H - 92), 0.7,
+                text(vis, "已选中 → 回车确认（或直接双击）", (12, H - 92), 0.7,
                      (60, 220, 255), 2)
 
         elif state in ("TRACK", "APPROACH", "RECAPTURE"):
@@ -669,19 +706,8 @@ def main():
                 break
             land_t[0] = now
             print("  再按一次 L 确认降落（3 秒内）")
-        elif kb in (13, 10) and state in ("ACQUIRE", "PAUSE") and sel["cand"]:
-            c0 = sel["cand"]
-            # 用当前帧重新对齐一次（选中到确认之间目标会动）
-            if cands:
-                near = min(cands, key=lambda q: math.hypot(
-                    q["cx"] - c0["cx"], q["cy"] - c0["cy"]))
-                if math.hypot(near["cx"] - c0["cx"],
-                              near["cy"] - c0["cy"]) < 40:
-                    c0 = near
-            trk.init(frame, (c0["cx"], c0["cy"]),
-                     half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
-            t_track[0] = time.time()
-            enter("TRACK", "人工确认")
+        elif kb in (13, 10) and state in ("ACQUIRE", "PAUSE"):
+            do_confirm()
         elif kb in (ord("w"), ord("a"), ord("s"), ord("d"),
                     ord("r"), ord("f"), ord("q"), ord("e")):
             manual = True
