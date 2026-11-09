@@ -232,22 +232,13 @@ def pull_frame_once():
 #  候选检测与 VLM 指认
 # ═══════════════════════════════════════════════════════════════════
 def detect_reds(bgr, min_area=4):
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    m = cv2.bitwise_or(
-        cv2.inRange(hsv, (0, 70, 40), (14, 255, 255)),
-        cv2.inRange(hsv, (166, 70, 40), (180, 255, 255)))
-    n, lab, st, cen = cv2.connectedComponentsWithStats(m, 8)
-    out = []
-    for i in range(1, n):
-        a = int(st[i][4])
-        if a < min_area:
-            continue
-        x, y, w, h = st[i][0], st[i][1], st[i][2], st[i][3]
-        out.append({"cx": float(cen[i][0]), "cy": float(cen[i][1]),
-                    "d": 2 * math.sqrt(a / math.pi), "area": a,
-                    "box": (int(x), int(y), int(w), int(h))})
-    out.sort(key=lambda c: -c["d"])
-    return out
+    """红点检测：用按真实画面调好的版本（HSV 收紧 + 形状 + 白纸环带）。
+
+    旧的松阈值在室内画面里出 626 个候选（窗帘/木箱全中）；
+    新版实测 6 个候选，且白纸红点排第一。
+    """
+    from mcpv.detect_live import detect_reds as _d
+    return _d(bgr)
 
 
 def vlm_hint(frame):
