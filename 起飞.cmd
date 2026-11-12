@@ -67,10 +67,15 @@ echo.
 echo ---------- 2. 飞机桥切到 gate_gcs，回包发给 %GCSIP% ----------
 %SSH% "bash ~/cpmvbyhuang/start_vision_gcs.sh %GCSIP%"
 echo.
+echo   1 = 只检测不驱动（SIM，练手/看画面）
+echo   2 = 驱动飞机（REAL，真飞用这个）
+set /p MODE=选 1 或 2(默认 1):
+if "%MODE%"=="2" (set GMODE=2) else (set GMODE=1)
+echo   地面模式: --mode %GMODE%
 echo ---------- 3. 笔记本起地面检测（gcs_gate --scale 1.0，每目 1920x1080，--mode 1 不驱动）----------
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" ^| Where-Object { $_.CommandLine -like '*gcs_gate*' } ^| ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 if not exist "%S14L%\gcs_gate.py" (echo   x 找不到 %S14L%\gcs_gate.py & pause & goto menu)
-start "笔记本检测 - 别关" /min cmd /c ""%PY%" -u gcs_gate.py --drone 192.168.2.20 --mode 1 --target reddot --headless --scale 1.0 > "%TEMP%\gcs_gate.log" 2>&1"
+start "笔记本检测 - 别关" /min "%~dp0start_gcs.bat" %GMODE%
 echo   已启动（最小化窗口，别关它）
 timeout /t 8 /nobreak >nul
 echo.
