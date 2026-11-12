@@ -40,7 +40,7 @@ echo.
 echo ---------- dryrun：只算指令，不发给飞机 ----------
 echo   操作：单击选候选 / 回车确认（无候选时=朝该点步进5m）/
 echo         +/- 调步长 / B 连续盲进 / G 扫视 / WASD RF QE 接管 /
-echo         T 恢复 / 空格急停 / X 退出 / L L 降落
+echo         T 恢复 / C 释放目标重选 / 空格急停 / X 退出 / L L 降落
 echo.
 "%PY%" scripts\breach_run.py --dry
 echo.
