@@ -1363,6 +1363,22 @@ def main():
             blind["t0"] = time.time()
             blind["hit_n"] = 0
             enter("BLIND", f"连续盲进 ({bp[0]:.0f},{bp[1]:.0f})")
+        elif kb == ord("c") and state in ("TRACK", "APPROACH",
+                                          "RECAPTURE", "PAUSE", "BLIND"):
+            # ★ C = 放弃当前目标，回 ACQUIRE 重新选
+            #   跟踪中点框是无效的（鼠标只在 ACQUIRE/PAUSE 生效），
+            #   所以需要这个"释放目标"的入口。
+            trk.reset()
+            sel["cand"] = None
+            blind["pix"] = None
+            manual = False
+            miss[0] = 0
+            good_n[0] = 0
+            d_hist.clear()
+            step["on"] = False
+            if live:
+                link.send_vel(0, 0, 0, 0)
+            enter("ACQUIRE", "C：放弃当前目标，请重新点选")
         elif kb == ord("g") and state in ("ACQUIRE", "PAUSE"):
             scan["on"] = True
             scan["t0"] = now
