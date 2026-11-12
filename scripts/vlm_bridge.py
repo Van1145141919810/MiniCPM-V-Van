@@ -127,14 +127,14 @@ def annotate(img, cands, pick, gap, elapsed):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
         cv2.putText(out, str(i), (pt[0] + r + 3, pt[1] - r),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2)
-    cv2.rectangle(out, (0, 0), (out.shape[1], 34), (0, 0, 0), -1)
+    cv2.rectangle(out, (0, out.shape[0] - 34), (out.shape[1], out.shape[0]), (0, 0, 0), -1)
     if pick:
         txt = "VLM SUGGEST: #%d   (ps gap %.2f,  %.1fs)" % (pick, gap, elapsed)
         col = (0, 255, 0)
     else:
         txt = "VLM: no answer  (use ps ranking)   (%.1fs)" % elapsed
         col = (0, 200, 255)
-    cv2.putText(out, txt, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
+    cv2.putText(out, txt, (8, out.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
     return out
 
 
