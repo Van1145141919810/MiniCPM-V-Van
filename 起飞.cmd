@@ -8,6 +8,8 @@ set "DRONE=visbot@192.168.2.20"
 set "FS=~/cpmvbyhuang/free_setpoints.sh"
 set "SSH=ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE%"
 
+:menu
+cls
 echo ============================================================
 echo   起飞助手（文豪的 S14 飞控 + 黄圣鑫的视觉参数）
 echo ============================================================
@@ -18,10 +20,13 @@ echo   4 = 起飞（新开终端窗口跑 fly.sh）
 echo   5 = 收尾（停视觉/监控/关 tmux 会话）
 echo   6 = 流程演练（sim 假数据跑完整步骤链，不飞）
 echo   7 = 看监控网页（开 SSH 隧道 + 浏览器）
+echo   8 = 看视觉日志（最近 20 行）
+echo   0 = 退出本菜单
 echo.
-set /p M=输入 1-7 回车(默认 1):
+set /p M=输入 0-8 回车(默认 1):
 if "%M%"=="" set M=1
 
+if "%M%"=="0" goto bye
 if "%M%"=="1" goto check
 if "%M%"=="2" goto prep
 if "%M%"=="3" goto dryrun
@@ -29,12 +34,13 @@ if "%M%"=="4" goto fly
 if "%M%"=="5" goto stop
 if "%M%"=="6" goto rehearse
 if "%M%"=="7" goto web
-echo 输入无效 & pause & exit /b 1
+if "%M%"=="8" goto vlog
+echo 输入无效 & pause & goto menu
 
 :check
 echo.
 echo ---------- 1. 连通性 ----------
-ping -n 1 -w 1500 192.168.2.20 | findstr /C:"TTL" >nul || (echo   x ping 不通 & pause & exit /b 1)
+ping -n 1 -w 1500 192.168.2.20 | findstr /C:"TTL" >nul || (echo   x ping 不通 & pause & goto menu)
 echo   OK ping 通
 %SSH% "echo   OK SSH 通"
 echo.
@@ -42,9 +48,9 @@ echo ---------- 2. 谁在发设定点（只读） ----------
 %SSH% "bash %FS% --status"
 echo.
 echo 判读：出现 geometric_controller / ego_planner / traj_server = 会抢设定点
-echo       处理：运行本脚本选 2（会用 free_setpoints.sh 关掉，保留 VINS）
+echo       处理：选 2（会用 free_setpoints.sh 关掉，保留 VINS）
 echo.
-pause & exit /b 0
+pause & goto menu
 
 :prep
 echo.
@@ -60,16 +66,16 @@ echo.
 echo 下一步：选 7 看网页，确认机况全绿（geometric_controller 必须显示未运行）
 echo         然后在网页里选档案「演示优化」、点"生成 fly.sh"
 echo.
-pause & exit /b 0
+pause & goto menu
 
 :dryrun
 echo.
-echo ---------- dry-run：打印生效参数包络（不飞） ----------
 set /p SITE=档案名(直接回车=演示优化):
 if "%SITE%"=="" set SITE=演示优化
-%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && python3 stage14_mission.py --site %SITE% --dry-run 2>&1 | tail -30"
+echo ---------- dry-run：%SITE% 的生效参数包络（不飞） ----------
+%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && python3 stage14_mission.py --site %SITE% --dry-run 2>&1 | tail -26"
 echo.
-pause & exit /b 0
+pause & goto menu
 
 :fly
 echo.
@@ -80,15 +86,15 @@ echo.
 start "飞行 - 按 T 交接 / 1-5 选点 / G 冲刺" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyChecking=no %DRONE% "bash ~/fly.sh"
 echo   已弹出新窗口。
 echo.
-pause & exit /b 0
+pause & goto menu
 
 :stop
 echo.
 echo ---------- 收尾 ----------
 %SSH% "pkill -f vision_bridge.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; echo   已停 vision / monitor / tmux"
-echo   注意：确认飞机已落地或已回手动，控制权在你手上
+echo   注意：确认飞机已落地或已回手动
 echo.
-pause & exit /b 0
+pause & goto menu
 
 :rehearse
 echo.
@@ -98,20 +104,33 @@ echo   2 = dash_reddot（冲刺：... -^> CommitTrack -^> Dash）
 set /p S=选 1 或 2(默认 1):
 if "%S%"=="2" (set SC=dash_reddot) else (set SC=dock_reddot)
 echo   场景: %SC%
-%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && timeout 180 python3 sim/run_sim.py %SC% 2>&1 | tail -14"
+%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && timeout 180 python3 sim/run_sim.py %SC% 2>&1 | tail -12"
 echo.
-pause & exit /b 0
+pause & goto menu
 
 :web
 echo.
 echo ---------- 开 SSH 隧道看监控网页 ----------
-echo   隧道: 本机 8080 -^> 飞机 127.0.0.1:8080
+echo   隧道: 本机 8080 -^> 飞机 127.0.0.1:8080（会弹一个最小化的 ssh 窗口）
 echo   浏览器会打开 http://127.0.0.1:8080
-echo   这个窗口请【不要关】，关了隧道就断（5 分钟后自动关）
+echo   那个 ssh 窗口【别关】，关了隧道就断；看完关掉它即可。
+echo.
 start "" /min ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes -N -L 8080:127.0.0.1:8080 %DRONE%
 timeout /t 3 /nobreak >nul
 start "" http://127.0.0.1:8080
 echo.
-echo   看完后可以关掉那个最小化的 ssh 窗口，或直接关浏览器。
+pause & goto menu
+
+:vlog
 echo.
-pause & exit /b 0
+echo ---------- 视觉日志（最近 20 行） ----------
+%SSH% "tail -20 /tmp/vision.log 2>/dev/null | grep -vE '^$'"
+echo.
+echo ---------- tmux 会话 ----------
+%SSH% "tmux ls 2>/dev/null || echo   没有 tmux 会话"
+echo.
+pause & goto menu
+
+:bye
+echo 退出。
+exit /b 0
