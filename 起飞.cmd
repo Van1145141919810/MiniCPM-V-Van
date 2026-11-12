@@ -164,12 +164,15 @@ pause & goto menu
 :vlm
 echo.
 echo ---------- VLM 第二意见（只打印建议，不发指令）----------
-echo   用 MiniCPM-V 把候选并排对比，给出"建议第几个"
+echo   用 MiniCPM-V 把候选并排对比，把建议画到「识别画面」上
+echo   ★ 一次性设置：网页「识别画面」右边的 [地址] 填
+echo       http://127.0.0.1:8092/snapshot.jpg
+echo     之后画面顶部会有一条绿字 VLM SUGGEST: #N
 echo   你看着按数字 + T 即可；它说错了不采纳就行
 echo.
 if not exist "%~dp0scripts\vlm_bridge.py" (echo   x 找不到 scripts\vlm_bridge.py & pause & goto menu)
-start "VLM 第二意见 - 别关" cmd /k "%~dp0start_vlm.bat"
-echo   已弹出窗口（会持续打印建议）。收尾时选 5 会一起关掉。
+start "VLM 建议服务" /min "%~dp0start_vlm.bat"
+echo   已在后台启动（最小化窗口，可关）。建议看网页，不看这个窗口。
 echo.
 pause & goto menu
 

@@ -24,8 +24,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import cv2
@@ -63,6 +65,79 @@ def fetch_cands(state_url: str):
     return out, g.get("stage"), g.get("sim")
 
 
+class Overlay(object):
+    """把最新一帧（带候选编号 + VLM 建议）通过小 HTTP 服务发出去。
+
+    不用改他的前端：把网页「识别画面」的地址改成
+        http://127.0.0.1:8092/snapshot.jpg
+    就能在同一块画面里看到编号和建议，不用多开窗口。
+    """
+    def __init__(self, port):
+        self.port = port
+        self.jpeg = None
+        self.lock = threading.Lock()
+        self.info = "(等候选…)"
+
+    def put(self, jpeg, info):
+        with self.lock:
+            self.jpeg, self.info = jpeg, info
+
+    def start(self):
+        holder = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                with holder.lock:
+                    buf = holder.jpeg
+                if self.path.startswith("/snapshot.jpg") and buf:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(buf)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(buf)
+                else:
+                    body = ("vlm_bridge 预览\n%s\n\n"
+                            "把网页「识别画面」的地址改成 "
+                            "http://127.0.0.1:%d/snapshot.jpg\n"
+                            % (holder.info, holder.port)).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+
+def annotate(img, cands, pick, gap, elapsed):
+    """在图上画候选编号 + 顶部建议条。"""
+    out = img.copy()
+    for i, c in enumerate(cands, 1):
+        col = (0, 255, 0) if pick == i else (0, 165, 255)
+        r = max(9, int(c.dmaj / 2) + 4)
+        pt = (int(c.u), int(c.v))
+        cv2.circle(out, pt, r, col, 2)
+        cv2.putText(out, str(i), (pt[0] + r + 3, pt[1] - r),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
+        cv2.putText(out, str(i), (pt[0] + r + 3, pt[1] - r),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2)
+    cv2.rectangle(out, (0, 0), (out.shape[1], 34), (0, 0, 0), -1)
+    if pick:
+        txt = "VLM SUGGEST: #%d   (ps gap %.2f,  %.1fs)" % (pick, gap, elapsed)
+        col = (0, 255, 0)
+    else:
+        txt = "VLM: no answer  (use ps ranking)   (%.1fs)" % elapsed
+        col = (0, 200, 255)
+    cv2.putText(out, txt, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
+    return out
+
+
 class Cand(object):
     """给 pick_core 用的轻量候选（它只读 u/v/dmaj）。"""
     __slots__ = ("u", "v", "dmaj", "ps")
@@ -84,6 +159,8 @@ def main():
     ap.add_argument("--max-cands", type=int, default=6)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--save-dir", default=str(ROOT / "eval" / "vlm_out"))
+    ap.add_argument("--serve-port", type=int, default=8092,
+                    help="把带建议的画面发到 http://127.0.0.1:<port>/snapshot.jpg（0=不发）")
     a = ap.parse_args()
 
     save = Path(a.save_dir)
@@ -94,6 +171,12 @@ def main():
     print(f"[vlm] 图像来源 {a.snap}   检测宽度 {a.det_width}")
     print(f"[vlm] 间隔 ≥{a.min_interval}s   "
           f"{'只在分数接近时问 (gap<=%g)' % a.gap if a.only_close else '有多个候选就问'}")
+    ov = None
+    if a.serve_port:
+        ov = Overlay(a.serve_port)
+        ov.start()
+        print("[vlm] 画面输出：把网页「识别画面」地址改成 "
+              "http://127.0.0.1:%d/snapshot.jpg" % a.serve_port)
     print("[vlm] 只给建议，不发指令。人选数字 + T。\n")
 
     last_key = None
@@ -167,6 +250,14 @@ def main():
             print(f"     {i}. ps={c.ps:.2f}  d={c.dmaj:.0f}px  ({c.u:.0f},{c.v:.0f}){mark}")
         print(f"   回答原文: {str(res.get('answer'))[:60]}")
         print(f"   存图: {save / ('grid_%s.jpg' % stamp)}\n")
+
+        if ov is not None:
+            ann = annotate(img, use, pick, gap, dt)
+            ok2, b2 = cv2.imencode(".jpg", ann,
+                                  [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if ok2:
+                ov.put(b2.tobytes(), "候选 %d，VLM 建议 #%s"
+                       % (len(use), pick or "无"))
 
         last_key, last_t = key, time.time()
         if a.once:

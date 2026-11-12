@@ -1,4 +1,4 @@
 @echo off
-rem start_vlm.bat —— 起 VLM 第二意见桥（只打印建议）
+rem start_vlm.bat —— VLM 第二意见（建议画到 8092 的图上给网页看）
 cd /d "%~dp0"
-"C:\miniforge3\envs\mcpv\python.exe" -u scripts\vlm_bridge.py
+"C:\miniforge3\envs\mcpv\python.exe" -u scripts\vlm_bridge.py --serve-port 8092
