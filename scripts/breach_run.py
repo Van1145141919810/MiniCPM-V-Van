@@ -736,6 +736,7 @@ def main():
             if math.hypot(q_near["cx"] - c0["cx"],
                           q_near["cy"] - c0["cy"]) < 40:
                 c0 = q_near
+        blind["pix"] = None        # ★ 已锁定目标，清掉步进点
         confirm_pos[0] = (c0["cx"], c0["cy"])
         trk.init(frame, (c0["cx"], c0["cy"]),
                  half_size=max(8, int(c0["d"] * 1.1)), d_px=c0["d"])
@@ -775,13 +776,15 @@ def main():
                               f"取了更近的 {order[0]['d']:.1f}px 那个；"
                               f"要选另一个请点得更准")
             else:
+                sel["cand"] = None      # ★ 点空白=取消选中，否则回车会确认旧候选
                 blind["pix"] = (x, y)
-                print(f"  没命中候选（最近的在 {dist0:.0f}px 外）→ 记为盲进点 "
+                print(f"  没命中候选（最近的在 {dist0:.0f}px 外）→ 记为步进点 "
                       f"({x:.0f},{y:.0f})，按回车开始慢慢前进")
                 return
         if hit is None:
+            sel["cand"] = None
             blind["pix"] = (x, y)
-            print(f"  当前没有候选 → 盲进点 ({x:.0f},{y:.0f})，按回车开始前进")
+            print(f"  当前没有候选 → 步进点 ({x:.0f},{y:.0f})，按回车前进")
             return
         blind["pix"] = None        # 命中候选时清掉盲进点
 
