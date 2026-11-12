@@ -29,9 +29,10 @@ echo   5 = 收尾（停飞机 tmux + 笔记本检测 + 隧道）
 echo   6 = 流程演练（sim，不飞）
 echo   7 = 看监控网页（隧道 + 浏览器）
 echo   8 = 看状态（视觉日志 + 回包 Hz + 候选）
+echo   9 = VLM 第二意见（实时建议，只打印不发指令）
 echo   0 = 退出
 echo.
-set /p M=输入 0-8 回车(默认 1):
+set /p M=输入 0-9 回车(默认 1):
 if "%M%"=="" set M=1
 if "%M%"=="0" goto bye
 if "%M%"=="1" goto check
@@ -42,6 +43,7 @@ if "%M%"=="5" goto stop
 if "%M%"=="6" goto rehearse
 if "%M%"=="7" goto web
 if "%M%"=="8" goto status
+if "%M%"=="9" goto vlm
 echo 输入无效 & pause & goto menu
 
 :check
@@ -115,6 +117,8 @@ pause & goto menu
 :stop
 echo.
 echo ---------- 收尾 ----------
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" ^| Where-Object { $_.CommandLine -like '*vlm_bridge*' } ^| ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+echo   VLM 建议桥已停（如果没有在跑会忽略）
 %SSH% "pkill -f vision_bridge.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; echo   飞机端已停"
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" ^| Where-Object { $_.CommandLine -like '*gcs_gate*' } ^| ForEach-Object { Stop-Process -Id $_.ProcessId -Force; '  笔记本检测已停 PID ' + $_.ProcessId }" 2>nul
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" ^| Where-Object { $_.CommandLine -like '*-L 8080*' } ^| ForEach-Object { Stop-Process -Id $_.ProcessId -Force; '  隧道已关 PID ' + $_.ProcessId }" 2>nul
@@ -154,6 +158,18 @@ if exist "%TEMP%\gcs_gate.log" (
 echo.
 echo ---------- tmux ----------
 %SSH% "tmux ls 2>/dev/null || echo   没有"
+echo.
+pause & goto menu
+
+:vlm
+echo.
+echo ---------- VLM 第二意见（只打印建议，不发指令）----------
+echo   用 MiniCPM-V 把候选并排对比，给出"建议第几个"
+echo   你看着按数字 + T 即可；它说错了不采纳就行
+echo.
+if not exist "%~dp0scripts\vlm_bridge.py" (echo   x 找不到 scripts\vlm_bridge.py & pause & goto menu)
+start "VLM 第二意见 - 别关" cmd /k "%~dp0start_vlm.bat"
+echo   已弹出窗口（会持续打印建议）。收尾时选 5 会一起关掉。
 echo.
 pause & goto menu
 
