@@ -104,8 +104,8 @@ echo   2 = dash_reddot（冲刺：... -^> CommitTrack -^> Dash）
 set /p S=选 1 或 2(默认 1):
 if "%S%"=="2" (set SC=dash_reddot) else (set SC=dock_reddot)
 echo   场景: %SC%
-echo   （约 50 秒，会一直滚日志；最后几行是关键结果，别中断）
-%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && timeout 200 python3 -u sim/run_sim.py %SC% 2>&1"
+echo   （约 45 秒，停靠悬停已缩到 3 秒；会一直滚日志，别中断）
+%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && timeout 200 python3 -u sim/run_sim.py %SC% --set GATE_DOCK_HOLD_S=3.0 --set GATE_REFINE_WAIT_S=0.5 2>&1"
 echo.
 pause & goto menu
 
