@@ -138,6 +138,12 @@ ENV_Z_MIN_M     = 0.30     # 高度下限（相对起飞点）
 ENV_Z_MAX_M     = 35.0     # 高度上限
 BATT_WARN_V     = 14.0     # 电压低于此告警（6S）
 V_BLIND_MS      = 1.0      # 盲进速度（不知道距离，必须慢）
+STEP_LEN_M      = 5.0      # ★ 点一下前进一步的默认距离（+/- 键调）
+STEP_LEN_MIN_M  = 1.0
+STEP_LEN_MAX_M  = 15.0
+STEP_SPEED_MS   = 1.0      # 步进速度（m/s）。1.0 兼顾快与安全
+STEP_VERTICAL   = False    # 是否同时按点击位置的高度差升降（默认关：更安全）
+STEP_MAX_EXTRA_S = 4.0     # 走够距离后的超时余量
 BLIND_MAX_S     = 25.0     # 盲进最长时间（超时自动停）
 BLIND_FIND_PX   = 120.0    # 跟踪点附近多大范围里出现红点算"找到"
 BLIND_FIND_N    = 3        # 连续这么多帧出现才接上
@@ -493,6 +499,17 @@ def rank_by_hint(cands, hint):
 # ═══════════════════════════════════════════════════════════════════
 #  主流程
 # ═══════════════════════════════════════════════════════════════════
+STEP_LEN_STATE = [STEP_LEN_M]      # 当前步长（+/- 键改）
+
+
+def step_len_adj(_dummy, delta):
+    """调整步长并打印。"""
+    v = STEP_LEN_STATE[0] + delta
+    v = max(STEP_LEN_MIN_M, min(STEP_LEN_MAX_M, v))
+    STEP_LEN_STATE[0] = v
+    print(f"  ★ 步长 = {v:.1f} m")
+
+
 RUN_TAG = [""]          # 本次运行的标签，用于统一命名
 _ORIG_STDOUT = sys.stdout
 
@@ -617,6 +634,8 @@ def main():
     stab = [0, None]      # [连续稳定帧数, 上一帧最优候选中心]
     origin = [None]       # 起飞点（第一次拿到的 pos），用于世界系围栏
     scan = {"on": False, "t0": 0.0}   # G 键扫视
+    step = {"on": False, "dir": (0.0, 0.0), "vz": 0.0,
+            "t0": 0.0, "len": 0.0, "origin": None}
     blind = {"pix": None, "t0": 0.0, "hit_n": 0}   # 盲进
     reacq = {"n": 0, "c": None}    # 检测兜底重锁的稳定计数
     manual_vel = [(0.0, 0.0, 0.0, 0.0)]
@@ -682,19 +701,29 @@ def main():
 
         # ★ 盲进：没检出候选、但点了一个像素点 → 朝那里慢慢飞过去
         if c0 is None:
-            bp = blind["pix"]
-            if bp is None:
+            bp_s = blind["pix"]
+            if bp_s is None:
                 print("  还没选目标：单击红点（或点一个大概位置走盲进）")
                 return
-            trk.init(frame, bp, half_size=28, d_px=None)
-            t_track[0] = time.time()
+            # ★ 点一下走固定距离（人眼兜底）
+            ex_s = (bp_s[0] - _state["CX"]) / _state["FX"]
+            ey_s = (bp_s[1] - _state["CY"]) / _state["FY"]
+            ang = math.atan(ex_s)              # 水平偏角，右为正
+            vbx = STEP_SPEED_MS * math.cos(ang)
+            vby = -STEP_SPEED_MS * math.sin(ang)   # 机体系 +y 向左
+            vz_s = 0.0
+            if STEP_VERTICAL:
+                vz_s = max(-0.5, min(0.5,
+                                     -STEP_SPEED_MS * math.sin(math.atan(ey_s))))
+            step.update({"on": True, "dir": (vbx, vby), "vz": vz_s,
+                         "t0": time.time(), "len": STEP_LEN_STATE[0], "origin": None})
+            st0 = link.status
+            if st0 and st0.get("pos"):
+                step["origin"] = tuple(st0["pos"])
             manual = False
-            miss[0] = 0
-            good_n[0] = 0
-            d_hist.clear()
-            blind["t0"] = time.time()
-            blind["hit_n"] = 0
-            enter("BLIND", f"盲进 ({bp[0]:.0f},{bp[1]:.0f})  {V_BLIND_MS:.1f} m/s")
+            print(f"  ★ 步进 {STEP_LEN_STATE[0]:.1f} m 朝 ({bp_s[0]:.0f},{bp_s[1]:.0f})"
+                  f"（偏角 {math.degrees(ang):+.1f}°）  速度 {STEP_SPEED_MS:.1f} m/s")
+            enter("STEP", f"步进 {STEP_LEN_STATE[0]:.1f} m")
             return
 
         if stab[0] < ACQ_STABLE_N and state == "ACQUIRE":
@@ -923,6 +952,42 @@ def main():
                 print(f"  [auto] 自动锁定 d={show_cands[0]['d']:.1f}px "
                       f"白纸分{show_cands[0]['paper']:.2f}")
                 do_confirm()
+
+        elif state == "STEP":
+            # 走够 L 米就停：实飞用 pos 位移判断，干跑按时长
+            el = now - step["t0"]
+            done_len = False
+            if step["origin"] is not None and link.status:
+                pn = link.status.get("pos")
+                if pn:
+                    moved = math.sqrt(sum((pn[i] - step["origin"][i]) ** 2
+                                          for i in range(3)))
+                    done_len = moved >= step["len"]
+                    if not done_len:
+                        text(vis, f"STEP  {moved:.1f}/{step['len']:.1f} m",
+                             (12, H - 120), 0.8, (0, 200, 255), 2)
+            if not done_len:
+                done_len = el >= step["len"] / max(STEP_SPEED_MS, 0.1)
+            if done_len or el > step["len"] / max(STEP_SPEED_MS, 0.1) \
+                    + STEP_MAX_EXTRA_S:
+                if live:
+                    link.send_vel(0, 0, 0, 0)
+                step["on"] = False
+                enter("ACQUIRE",
+                      f"步进完成（{el:.1f}s），请重新点选/确认")
+            elif not manual and now - last_sent > 0.1:
+                last_sent = now
+                if live:
+                    link.send_vel(step["dir"][0], step["dir"][1], step["vz"], 0)
+                if now - last_print[0] > 0.5:
+                    last_print[0] = now
+                    print(f"    {'DRY ' if not live else ''}步进中 "
+                          f"{el:4.1f}s / {step['len']/STEP_SPEED_MS:.1f}s  "
+                          f"vel=({step['dir'][0]:+.1f},{step['dir'][1]:+.1f})")
+            if step["on"]:
+                text(vis, f"STEP  {el:.1f}s / "
+                          f"{step['len']/max(STEP_SPEED_MS,0.1):.1f}s",
+                     (12, H - 120), 0.8, (0, 200, 255), 2)
 
         elif state == "BLIND":
             # ★ 盲进：不知道距离，只按固定慢速往前飞，同时盯住点选的那块纹理。
@@ -1207,6 +1272,7 @@ def main():
                 "APPROACH": (80, 240, 90), "RECAPTURE": (60, 200, 255),
                 "HANDOFF": (0, 140, 255), "PAUSE": (60, 60, 240),
                 "MANUAL": (60, 60, 240), "BLIND": (60, 200, 255),
+                "STEP": (0, 200, 255),
                 "SCAN": (60, 200, 255)}.get(state, (235, 235, 235))
         text(vis, f"STATE: {state}", (12, 30), 0.85, scol, 2)
         if state in ("TRACK", "APPROACH", "RECAPTURE"):
@@ -1280,6 +1346,20 @@ def main():
                 enter("ACQUIRE", "T：重新选目标（请重新单击红点）")
             else:
                 print("  （当前不是手动接管状态，T 无效）")
+        elif kb in (ord("+"), ord("=")):
+            step_len_adj(0, +1.0)
+        elif kb in (ord("-"), ord("_")):
+            step_len_adj(0, -1.0)
+        elif kb == ord("b") and state in ("ACQUIRE", "PAUSE") and blind["pix"]:
+            bp = blind["pix"]
+            trk.init(frame, bp, half_size=28, d_px=None)
+            t_track[0] = time.time()
+            miss[0] = 0
+            good_n[0] = 0
+            d_hist.clear()
+            blind["t0"] = time.time()
+            blind["hit_n"] = 0
+            enter("BLIND", f"连续盲进 ({bp[0]:.0f},{bp[1]:.0f})")
         elif kb == ord("g") and state in ("ACQUIRE", "PAUSE"):
             scan["on"] = True
             scan["t0"] = now
