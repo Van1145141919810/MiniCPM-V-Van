@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,23 +42,62 @@ import cv2
 import numpy as np
 
 # ── 配置（可用环境变量覆盖）────────────────────────────────────────
-ADVICE_PATH = Path(os.environ.get("CPMV_ADVICE") or
-                   (Path(os.environ.get("TEMP", ".")) / "cpmv_advice.json"))
+def _default_advice_path():
+    """建议 JSON 的默认路径。
+
+    优先级: CPMV_ADVICE → $TEMP / $TMP → tempfile.gettempdir()
+    为什么不是直接 tempfile.gettempdir(): tempfile 在**临时目录不可写**时
+    会一路退到 os.getcwd()（实测过: 沙箱/受限环境下 gettempdir() 返回当前目录），
+    那样写端和读端就可能落到不同地方。先吃 $TEMP 可以保证 Windows 上行为
+    和之前完全一致，Linux 上没有 TEMP 才走 gettempdir()（= /tmp）。
+    """
+    p = os.environ.get("CPMV_ADVICE")
+    if p:
+        return Path(p)
+    for k in ("TEMP", "TMP", "TMPDIR"):
+        d = os.environ.get(k)
+        if d and os.path.isdir(d):
+            return Path(d) / "cpmv_advice.json"
+    return Path(tempfile.gettempdir()) / "cpmv_advice.json"
+
+
+ADVICE_PATH = _default_advice_path()
 MAX_AGE_S = 600.0          # 超过这么久没更新 → 不再显示（防止显示上次的旧结果）
 
-_state = {"mtime": None, "advice": None, "t": 0.0, "err": None}
+_state = {"mtime": None, "key": None, "advice": None, "t": 0.0, "err": None}
 
 _FONTS = {}
 
+# 中文字体候选：Windows / Linux(WQY、Noto) / macOS
+# 也可以用环境变量 CPMV_FONT 指定一个 .ttf/.ttc
+_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+
 
 def _font(size):
+    """找得到中文字体就返回 ImageFont；找不到返回 None（调用方退 cv2.putText）。"""
     if size in _FONTS:
         return _FONTS[size]
     f = None
-    for p in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"):
-        if os.path.exists(p):
+    try:
+        from PIL import ImageFont
+    except Exception:
+        ImageFont = None
+    if ImageFont is not None:
+        cands = ([os.environ["CPMV_FONT"]] if os.environ.get("CPMV_FONT") else []) + list(_FONT_CANDIDATES)
+        for p in cands:
+            if not p or not os.path.exists(p):
+                continue
             try:
-                from PIL import ImageFont
                 f = ImageFont.truetype(p, size)
                 break
             except Exception:
@@ -66,15 +106,24 @@ def _font(size):
     return f
 
 
+def _put_ascii(bgr, items):
+    """PIL 或中文字体都没有时的兜底：cv2.putText 画 ASCII（中文字符被过滤）。"""
+    for text, xy, size, col in items:
+        s = "".join(ch for ch in text if 32 <= ord(ch) < 127) or "-"
+        # items 的 xy 按 PIL 左上角约定，cv2.putText 按左下角基线 → y 下移 size
+        cv2.putText(bgr, s, (xy[0], xy[1] + size),
+                    cv2.FONT_HERSHEY_SIMPLEX, max(0.4, size / 24.0), col, 2)
+    return bgr
+
+
 def _put_cn(bgr, items):
-    """items=[(text,(x,y),size,(B,G,R))]，一次 PIL 往返画完；PIL 不可用就退 ASCII。"""
+    """items=[(text,(x,y),size,(B,G,R))]，一次 PIL 往返画完；PIL 或中文字体不可用就退 ASCII。"""
     try:
         from PIL import Image, ImageDraw
     except Exception:
-        for text, xy, size, col in items:
-            cv2.putText(bgr, text.encode("ascii", "ignore").decode() or "-", xy,
-                        cv2.FONT_HERSHEY_SIMPLEX, size / 24.0, col, 2)
-        return bgr
+        return _put_ascii(bgr, items)
+    if any(_font(size) is None for _, _, size, _ in items):
+        return _put_ascii(bgr, items)
     img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     d = ImageDraw.Draw(img)
     for text, xy, size, col in items:
@@ -94,7 +143,10 @@ def load_advice(path=None, max_age=MAX_AGE_S):
     except Exception:
         _state["advice"] = None
         return None
-    if _state["mtime"] != st.st_mtime:
+    # 缓存键要带上路径: 否则用 --advice-file 换文件时, 只要 mtime 撞上就会读到上一个文件的缓存
+    key = (str(p), st.st_mtime)
+    if _state.get("key") != key:
+        _state["key"] = key
         _state["mtime"] = st.st_mtime
         try:
             _state["advice"] = json.loads(p.read_text(encoding="utf-8"))
@@ -106,7 +158,9 @@ def load_advice(path=None, max_age=MAX_AGE_S):
     a = _state["advice"]
     if a is None:
         return None
-    if time.time() - _state["t"] > max_age:
+    # 过期判据用**文件自身的 mtime**, 不是「我上次解析它的时刻」
+    #   —— 否则写端 (bridge / fly_console) 挂掉后, 最后一条建议还会在画面上再留 max_age (默认 10 分钟)
+    if time.time() - st.st_mtime > max_age:
         return None
     return a
 
@@ -119,14 +173,18 @@ def _px(v, n, fallback=0.0):
 
 
 def draw_advice(bgr, path=None, max_age=MAX_AGE_S):
-    """把建议画到 bgr（原地返回新图）。永远不抛异常。"""
+    """把建议画到 bgr（原地返回新图）。永远不抛异常。
+
+    **没有建议文件 / 已过期 → 原样返回 bgr**（不画黑条、不做 PIL 转换）。
+    """
     try:
         a = load_advice(path, max_age)
+        if not a:
+            return bgr                      # ← 没东西可画就什么都不做
         H, W = bgr.shape[:2]
         out = bgr
-        if not a or a.get("state") != "ok":
-            txt = "VLM: --" if not a else ("VLM: 看不清，请手动挪一下" if a.get("state") == "fail"
-                                           else "VLM: 正在看…")
+        if a.get("state") != "ok":
+            txt = ("VLM: 看不清，请手动挪一下" if a.get("state") == "fail" else "VLM: 正在看…")
             return _bar(out, [(txt, (0, 200, 255))], None)
         # 框
         if a.get("box"):
@@ -148,8 +206,7 @@ def draw_advice(bgr, path=None, max_age=MAX_AGE_S):
         if a.get("dot"):
             u, v = _px(a["dot"][0], W), _px(a["dot"][1], H)
             cv2.circle(out, (u, v), max(8, W // 200), (0, 0, 255), 2)
-        # ── 新增（2026-12-06）：YOLO 多候选 / 合并窗组 / 锁定目标 ──────────
-        #    advice.json 里多两个字段即可，gcs_gate 那边**不用改**（还是这一行调用）
+        # ── YOLO 模式：多候选 / 合并窗组 / 锁定目标（多字段，不改旧路径）──
         cands = a.get("cands") or []
         sel = a.get("selected") or None
         for c in cands:
@@ -242,7 +299,7 @@ def _badge(img, advice):
     x0, y0 = 8, 8
     plate = img[y0:y0 + bh, x0:x0 + bw].copy()
     cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + bh), (0, 0, 0), -1)
-    img[y0:y0 + bh, x0:x0 + bw] = cv2.addWeighted(img[y0:y0 + bh, x0:x0 + bw], 0.35, plate, 0.0, 0)
+    img[y0:y0 + bh, x0:x0 + bw] = cv2.addWeighted(img[y0:y0 + bh, x0:x0 + bw], 0.65, plate, 0.35, 0)
     cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + bh), (90, 90, 90), 1)
     put = []
     y = y0 + pad // 2
@@ -304,6 +361,7 @@ def write_advice_yolo(cands, selected_no, merge, win_px, dist_m, W, H, ms=None,
     except Exception as e:
         print("[advice_overlay] 写 advice 失败: %s" % e, flush=True)
     return d
+
 
 def to_advice_dict(r, W, H):
     """WindowFinder.find() 的结果 → advice.json（坐标归一化）。"""
