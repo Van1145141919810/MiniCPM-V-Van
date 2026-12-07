@@ -1,0 +1,26 @@
+{
+ "name": "dsE_ft",
+ "weights_best": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage2\\weights\\best.pt",
+ "weights_last": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage2\\weights\\last.pt",
+ "train_minutes_total": 23.5,
+ "mAP50": 0.7566113901768202,
+ "mAP50_95": 0.4906568154729949,
+ "precision": 0.7331848657087842,
+ "recall": 0.7220125786163522,
+ "imgsz": 1280,
+ "batch": 2,
+ "data": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\data\\dsE_finetune\\data.yaml",
+ "stages": {
+  "stage1": {
+   "save_dir": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage1",
+   "last": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage1\\weights\\last.pt",
+   "best": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage1\\weights\\best.pt",
+   "minutes": 6.2
+  },
+  "stage2": {
+   "save_dir": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage2",
+   "best": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsE_ft_stage2\\weights\\best.pt",
+   "minutes": 16.7
+  }
+ }
+}

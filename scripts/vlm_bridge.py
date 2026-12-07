@@ -116,7 +116,7 @@ class Overlay(object):
 
 
 def annotate(img, cands, pick, gap, elapsed):
-    """在图上画候选编号 + 顶部建议条。"""
+    """在图上画候选编号 + 底部建议条（底部 34 px，不挡他画在左上角的阶段文字）。"""
     out = img.copy()
     for i, c in enumerate(cands, 1):
         col = (0, 255, 0) if pick == i else (0, 165, 255)

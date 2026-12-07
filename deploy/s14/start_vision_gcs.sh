@@ -16,9 +16,25 @@ set +u
 source /opt/ros/noetic/setup.bash 2>/dev/null
 source /home/visbot/ros_ws/devel/setup.bash 2>/dev/null
 pkill -f vision_bridge.py 2>/dev/null
-tmux kill-session -t vision 2>/dev/null
+pkill -f run_vision.py 2>/dev/null
+command -v tmux >/dev/null 2>&1 && tmux kill-session -t vision 2>/dev/null
 sleep 1
-tmux new -d -s vision -c "$S14" "python3 run_vision.py gate_gcs --target reddot --gcs $GCS --tx-hz $TXHZ _tx_max_w:=$TXW _raw_max_kb:=900 > /tmp/vision_gcs.log 2>&1"
+# 2026-11-25：新飞机上**没装 tmux**（command -v tmux 为空）→ 原来的 tmux 启动会静默失败，
+#   桥根本没起来但脚本照样打印"已启动"。这里加 nohup 兜底。
+if command -v tmux >/dev/null 2>&1; then
+  tmux new -d -s vision -c "$S14" "python3 run_vision.py gate_gcs --target reddot --gcs $GCS --tx-hz $TXHZ _tx_max_w:=$TXW _raw_max_kb:=900 > /tmp/vision_gcs.log 2>&1"
+else
+  # 没有 tmux 时用 setsid 派生：**必须 setsid + 三重重定向**，否则 ssh 会一直等到子进程退出
+  cd "$S14" || exit 1
+  setsid nohup python3 run_vision.py gate_gcs --target reddot --gcs "$GCS" --tx-hz "$TXHZ" _tx_max_w:="$TXW" _raw_max_kb:=900 < /dev/null > /tmp/vision_gcs.log 2>&1 &
+  disown 2>/dev/null || true
+  cd "$HOME" || true
+fi
 sleep 8
 echo "--- 地面站 $GCS  上行宽度 $TXW  上行帧率 $TXHZ Hz  原样转发 ---"
-grep -E '生效参数|上行 bind|下行 connect' /tmp/vision_gcs.log | head -3
+grep -E '生效参数|上行 bind|下行 connect' /tmp/vision_gcs.log | head -3 || true
+if pgrep -f 'vision_bridge.py|run_vision.py' >/dev/null 2>&1; then
+  echo "    (桥进程在跑)"
+else
+  echo "    ★ 桥没起来！看 /tmp/vision_gcs.log"
+fi

@@ -1,0 +1,26 @@
+{
+ "name": "dsC1280",
+ "weights_best": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage2\\weights\\best.pt",
+ "weights_last": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage2\\weights\\last.pt",
+ "train_minutes_total": 106.5,
+ "mAP50": 0.7942283563643461,
+ "mAP50_95": 0.5089657345016303,
+ "precision": 0.8057077599786796,
+ "recall": 0.7296736247260985,
+ "imgsz": 1280,
+ "batch": 2,
+ "data": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\data\\dsC_cmp_fe_hznu_dist\\data.yaml",
+ "stages": {
+  "stage1": {
+   "save_dir": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage1",
+   "last": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage1\\weights\\last.pt",
+   "best": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage1\\weights\\best.pt",
+   "minutes": 35.9
+  },
+  "stage2": {
+   "save_dir": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage2",
+   "best": "D:\\Desktop\\无人系统\\MiniCPM-V\\eval\\wlab\\runs\\dsC1280_stage2\\weights\\best.pt",
+   "minutes": 70.1
+  }
+ }
+}
