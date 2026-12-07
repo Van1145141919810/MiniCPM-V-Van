@@ -389,6 +389,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         return f["clean"], "帧%d" % k
 
     def push_advice(ms=None, text=None):
+        # ★ 2026-12-07: 桌面演练（没 --live）不写 advice.json。
+        #   以前离线演练也写，这些框会被 gcs_gate 画到 8091 的【实时】画面上，
+        #   但坐标来自录像帧 → 位置完全对不上，看起来像"误检"。
+        if not live:
+            return
         cl, tr = st["cands"], st["tracker"]
         if cl is None:
             return
@@ -434,9 +439,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                             "合并" if merge else "单窗格"))
         return r
 
+    _inj = ("**会真的动**" if moving
+            else ("只打印 + 不跑 fly.sh（不 arm / 不起飞）" if live else "只打印(dry-run，离线录像)"))
     print("=" * 70)
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
-          % ("连飞机" if live else "桌面演练", "**会真的动**" if moving else "只打印(dry-run)"))
+          % ("连飞机" if live else "桌面演练", _inj))
     print("  I = 检测出候选    1-9 = 选候选    J = 合并开关    O = 自动接近")
     print("  U = 前进 4 m（原来的）    N/P = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / 回车")
@@ -468,8 +475,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             continue
         # ---- 数字：候选有效期内=选候选；否则**照旧透传**（远端 1-5 是选点）----
         if k.isdigit() and k != "0":
-            # ★ 交接（T）之后 / 已不在手动段 → 数字必须原样给文豪（他按数字 + T 选点）
-            if st.get("handoff") or (live and not flight.manual_ok):
+            # ★ 交接（T）之后 / 真飞且不在手动段 → 数字必须原样给文豪（他按数字 + T 选点）
+            # ★ 2026-12-07: 加 `and moving` —— dry-run 下不跑 fly.sh，flight.manual_ok 永远是 False，
+            #   以前会把数字全透传出去，导致"按数字选不了候选"（tracker 也就建不起来）。
+            if st.get("handoff") or (live and moving and not flight.manual_ok):
                 if live and k != "?":
                     flight.send(k)
                 continue
@@ -488,8 +497,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 tr = st["tracker"]
                 print("\n▌ 锁定 #%d  score %.2f  单窗宽 %.0f px  估距 %.1f m"
                       % (no, c.score, tr.window_width_px(), tr.dist_m()), flush=True)
-                print("▌   → 现在按 U（前进 4 m）或 O（自动接近）；到 20 m 左右按 T 交红点",
-                      flush=True)
+                print("▌   → 现在按 U（前进 4 m）或 O（自动接近）；到 %.0f m 左右按 T 交红点"
+                      % stop_m, flush=True)
                 push_advice(text="锁定 #%d" % no)
                 continue
             if cl is not None:
@@ -508,7 +517,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             continue
         # ---- U：前进 4 米（沿用原逻辑；有锁定目标时用跟踪框给建议）----
         if k == "u":
-            if live and not flight.manual_ok:
+            # 只在"真的要动"时才要求处于手动段；dry-run 下照常打印计划给操作员看
+            if live and moving and not flight.manual_ok:
                 print("\n▌ 现在不是手动段（阶段=%s），不执行" % flight.stage, flush=True)
                 continue
             t_fwd = FWD_STEP_M / TELEOP_XY_SPEED
@@ -535,7 +545,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if tr is None:
                 print("\n▌ 先 I 再按数字锁定一个候选", flush=True)
                 continue
-            if live and not flight.manual_ok:
+            # 只在"真的要动"时才要求处于手动段；dry-run 下仍可跑接近循环（只跟踪、不推进）
+            if live and moving and not flight.manual_ok:
                 print("\n▌ 现在不是手动段（阶段=%s），不执行" % flight.stage, flush=True)
                 continue
             max_appr = float(getattr(a, "max_approach_s", 30.0) or 30.0)
@@ -690,9 +701,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
 
 def main():
     ap = argparse.ArgumentParser(allow_abbrev=False)          # 避免 --offline 与 --offline-video 歧义
-    ap.add_argument("--live", action="store_true", help="连飞机（否则桌面演练）")
+    ap.add_argument("--live", action="store_true",
+                    help="连飞机（否则桌面演练）。不带 --allow-move 时**不执行 fly.sh**，不会 arm/起飞")
     ap.add_argument("--allow-move", action="store_true",
-                    help="真的往飞机注入按键（默认只打印 dry-run；必须显式开）")
+                    help="真飞：执行 fly.sh（会 arm + 起飞）并真的注入按键。默认完全不动飞机")
     ap.add_argument("--frame", type=int, default=254, help="桌面演练的起始帧号")
     ap.add_argument("--legacy", action="store_true",
                     help="回到旧的三路融合（SegFormer+GDINO）路径")
@@ -728,7 +740,17 @@ def main():
         t0 = time.time()
         yf = YoloFinder(weights=a.yolo_weights)
         print("YOLO 就绪（%.1f s）\n" % (time.time() - t0), flush=True)
-        flight = Flight(live, remote_cmd=a.remote_cmd)
+        # ★ 2026-12-07: dry-run（--live 但不 --allow-move）**绝不执行 fly.sh**。
+        #   以前 --live 一律跑 `bash ~/fly.sh` → 飞机照样 arm + 起飞（拆桨放桌上也会推，
+        #   靠 takeoff_range_stalled 之类的保护兜住，但会真解锁、真推桨）。
+        #   现在改成远端跑 `cat`：按键原样回显，不 arm、不起飞。
+        rc = a.remote_cmd
+        if live and not moving and not rc:
+            rc = "cat"
+            print("  ⚠ dry-run：不执行 fly.sh（不 arm、不起飞）—— 远端只跑 cat 回显按键",
+                  flush=True)
+            print("    （确认无误后，用菜单 4 选 2 / --allow-move 才是真飞）\n", flush=True)
+        flight = Flight(live, remote_cmd=rc)
         flight.start()
         keys = Keys()
         try:
@@ -820,7 +842,7 @@ def main():
                 if not adv.advice or adv.advice.get("state") != "ok":
                     print("\n▌ 还没有可用建议 —— 先按 I", flush=True)
                     continue
-                if live and not flight.manual_ok:
+                if live and moving and not flight.manual_ok:
                     print("\n▌ 现在不是手动段（阶段=%s），不执行。"
                           "等你看到「段 manual」再按 U" % flight.stage, flush=True)
                     continue
