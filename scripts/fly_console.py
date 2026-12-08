@@ -653,7 +653,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             print("▌ 自动接近停止：%s；最后单窗宽 %.0f px，估距 %.1f m"
                   % (reason, tr.window_width_px(), tr.dist_m()), flush=True)
             if ("交接距离" in reason) or ("盲走" in reason):
-                print("▌   ★ 已到交接距离：按 T 让文豪跟红点，然后 G 破窗", flush=True)
+                print("▌   ★ 已到交接距离：按 T 让文豪跟红点，然后 G 窗户救援", flush=True)
             continue
         # ---- 离线换帧 ----
         if k == "n" and not live:
@@ -681,16 +681,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             except Exception:
                 pass
             continue
-        # ---- G：破窗（转发后同样清空）----
+        # ---- G：窗户救援（转发后同样清空）----
         if k == "g":
             if live and k != "?":
                 flight.send(k)
             st.update({"cands": None, "tracker": None, "sel": None, "handoff": True})
-            print("\n▌ G 已转发（破窗）；我们的候选已清空", flush=True)
+            print("\n▌ G 已转发（窗户救援）；我们的候选已清空", flush=True)
             try:
                 _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
                           if st["frame"] is not None else (1920, 1080))
-                write_advice_yolo([], None, merge, None, None, _w, _h, text="已破窗 G")
+                write_advice_yolo([], None, merge, None, None, _w, _h, text="已窗户救援 G")
             except Exception:
                 pass
             continue

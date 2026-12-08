@@ -1,14 +1,14 @@
 @echo off
 chcp 936 >nul
 cd /d "%~dp0"
-title 破窗前置 - 红点跟踪
+title 窗户救援前置 - 红点跟踪
 
 set "PY=C:\miniforge3\envs\mcpv\python.exe"
 if not exist "%PY%" set "PY=python"
 set PYTHONPATH=%CD%\src;%CD%\scripts
 
 echo ============================================================
-echo   破窗前置：红点跟踪 -^> 接近 -^> 交接
+echo   窗户救援前置：红点跟踪 -^> 接近 -^> 交接
 echo ============================================================
 echo   连续跟踪版本（不是点击式 demo）
 echo.

@@ -85,7 +85,7 @@ rec("A", "演示优化.conf 无 BOM 且关键行齐全",
     raw[:3] != b"\xef\xbb\xbf" and not miss, f"缺: {miss}" if miss else "")
 
 # cmd/bat：GBK 无 BOM + 只用 CRLF
-for name in ("起飞.cmd", "start_gcs.bat", "start_vlm.bat", "破窗.cmd"):
+for name in ("起飞.cmd", "start_gcs.bat", "start_vlm.bat", "窗户救援.cmd"):
     p = MY / name
     if not p.exists():
         rec("A", f"{name} 存在", False)

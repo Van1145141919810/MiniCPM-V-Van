@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""breach_run.py —— 真机版：红点跟踪 → 接近 → 交接（破窗前置）
+"""breach_run.py —— 真机版：红点跟踪 → 接近 → 交接（窗户救援前置）
 
 ═══════════════════════════════════════════════════════════════════
 和 demo_fly.py 的区别
@@ -539,7 +539,7 @@ def main():
     use_vlm = USE_VLM_HINT and not a.no_vlm
 
     print("=" * 64)
-    print("  破窗前置：红点跟踪 → 接近 → 交接")
+    print("  窗户救援前置：红点跟踪 → 接近 → 交接")
     print("    1 = 真飞（螺旋桨已装、场地清空）")
     print("    2 = dryrun（只算指令、不发给飞机）")
     print("=" * 64)
@@ -1294,7 +1294,7 @@ def main():
         if warn:
             text(vis, warn, (12, H - 148), 0.7, (60, 60, 240), 2)
         if trans and trans[-1]["to"] == "HANDOFF":
-            text(vis, "HANDOFF DONE — 交给破窗模块", (12, H - 170), 0.8,
+            text(vis, "HANDOFF DONE — 交给窗户救援模块", (12, H - 170), 0.8,
                  (0, 160, 255), 2)
 
         # ★ 显示缩放：窗口太大超出屏幕，鼠标点不准
