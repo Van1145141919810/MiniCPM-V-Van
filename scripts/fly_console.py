@@ -541,6 +541,13 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             continue
         # ---- O：自动接近 ----
         if k == "o":
+            # ★ 2026-12-14: #28 巡逻模式用 "no" 回复（继续巡逻）—— "no" 的 o 必须透传给飞机。
+            #   已交接（按过 T/G）或不在手动段（巡逻/自动段）时，o 原样转发；
+            #   手动段里才走「自动接近」（要重新用 O 先按 I 清 handoff）。
+            if live and (st.get("handoff") or not flight.manual_ok):
+                if live and k != "?":
+                    flight.send(k)
+                continue
             tr = st["tracker"]
             if tr is None:
                 print("\n▌ 先 I 再按数字锁定一个候选", flush=True)
