@@ -3,21 +3,28 @@
 
 它干什么
 ──────────────────────────────────────────────────────────────
-  · 独占一个 SSH 会话跑 `bash ~/fly.sh`（和以前一模一样，文豪的代码一行不改）
-  · 把本地按键**原样转发**给飞机（WASD / R F / Q E / 空格 / T / L / X / 1-5 全部照旧）
-  · 额外接管两个键：
-        I      问一次「窗户在哪」→ 三路融合 → 3.2 s 后出建议
-        U      执行当前建议（往 SSH 里注入按键，走文豪手动段的速度积分）
-  · 把建议写进 advice.json，gcs_gate 那边读它画到 8091 那张图上
+  · 独占一个 SSH 会话跑飞行脚本（默认 source…; bash ~/fly.sh；4→3 巡逻时是 ~/fly_patrol.sh）
+  · 本地键（自己消费、不转发；其余键**全部原样转发**给飞机）：
+        I      8091 取图 → YOLO(8098) 检测窗户候选
+        1-9    候选有效期内选候选（窗口外 / 已交接时透传）
+        J      合并开关
+        O      自动接近（手动段；已交接或不在手动段时透传 —— 巡逻的 no 用）
+        U      前进 4 m（手动段）
+        N / P  离线换帧（仅离线演练；--live 时透传）
+        Esc    退出控制台（不发给飞机）
+        T      转发 t + 清候选 + 置 handoff（之后数字键透传给飞机）
+        G      转发 g + 清候选 + 置 handoff
+  · 候选/锁定框写进 advice.json，gcs_gate 读它画到 8091 画面上
+  · 巡逻（#28）：T=开始/恢复巡逻  yes=确认红点移交  no=继续扫视  N=直接进模式  C=取消暂停
 
 三种运行方式
-    python scripts\\fly_console.py --offline            # 桌面演练：拿录像帧当相机，不连飞机
-    python scripts\\fly_console.py --live --dry-run     # 连飞机，但**不真的动**（只打印要发什么键）
-    python scripts\\fly_console.py --live --allow-move  # 真的动（默认不允许，必须显式开）
+    python scripts\\fly_console.py                       # 桌面演练：录像帧当相机，不连飞机
+    python scripts\\fly_console.py --live                # 连飞机但**不真的动**（远端跑 cat，只打印）
+    python scripts\\fly_console.py --live --allow-move   # 真的动（默认不允许，必须显式开）
 
 安全
-  · 默认 --dry-run：U 只打印、不注入
-  · 只在 stage=manual（手动段）时才允许注入；其它阶段一律透传
+  · 默认 dry-run：U/O 只打印、不注入
+  · 只在 stage=manual（手动段）才允许注入 U/O；其它阶段（auto / commit / patrol）不执行
   · 任何异常 → 停发 + 打印，绝不吞掉后继续发
 """
 from __future__ import annotations
@@ -239,8 +246,9 @@ class Flight(object):
         # ── 阶段跟踪（只根据远端输出判断，绝不猜）──────────────────
         #   pre     : 还没进手动段（fly.sh 的 yes 确认、preflight 的 c、arm 的重试都在这里）
         #   manual  : 手动段 —— **只有这个阶段才允许注入按键**
-        #   commit  : 冲刺确认段 —— Y 要透传给他
+        #   commit  : 冲刺确认段 —— G 要透传给他
         #   auto    : Detect / Approach / Dash / Land 等自动段
+        #   patrol  : 巡逻段（#28: patrol_transit / patrol_scan / patrol_review）
         self.stage = "pre"
         self.manual_ok = False
         self.commit_ok = False
@@ -270,6 +278,9 @@ class Flight(object):
             self.stage, self.manual_ok, self.commit_ok = "manual", True, False
         elif ("按 **Y** 冲刺" in s) or ("按 G 冲刺" in s) or ("按 G " in s and "冲刺" in s):
             self.stage, self.manual_ok, self.commit_ok = "commit", False, True
+        elif ("段 patrol" in s):
+            # 巡逻段（patrol_transit / patrol_scan / patrol_review）—— 不是手动段，U/O 不该注入
+            self.stage, self.manual_ok, self.commit_ok = "patrol", False, False
         elif ("★ T →" in s) or ("段 wait" in s) or ("段 align" in s) or \
                 ("段 dash" in s) or ("段 brake" in s) or ("段 hold" in s) or \
                 ("→ 冲刺" in s) or ("刹停" in s) or ("自动降落" in s) or ("AUTO.LAND" in s):
@@ -447,6 +458,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("  I = 检测出候选    1-9 = 选候选    J = 合并开关    O = 自动接近")
     print("  U = 前进 4 m（原来的）    N/P = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / 回车")
+    print("  巡逻(#28)：T 开始/恢复巡逻  yes 确认红点移交  no 继续扫视  N 直接进模式  C 取消暂停")
     print("=" * 70, flush=True)
 
     while True:
@@ -542,19 +554,15 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         # ---- O：自动接近 ----
         if k == "o":
             # ★ 2026-12-14: #28 巡逻模式用 "no" 回复（继续巡逻）—— "no" 的 o 必须透传给飞机。
-            #   已交接（按过 T/G）或不在手动段（巡逻/自动段）时，o 原样转发；
-            #   手动段里才走「自动接近」（要重新用 O 先按 I 清 handoff）。
-            if live and (st.get("handoff") or not flight.manual_ok):
+            #   已交接（按过 T/G）→ 透传；真飞且不在手动段（巡逻/自动段）→ 透传；
+            #   手动段（以及 dry-run，moving=False）才走「自动接近」。
+            if live and (st.get("handoff") or (moving and not flight.manual_ok)):
                 if live and k != "?":
                     flight.send(k)
                 continue
             tr = st["tracker"]
             if tr is None:
                 print("\n▌ 先 I 再按数字锁定一个候选", flush=True)
-                continue
-            # 只在"真的要动"时才要求处于手动段；dry-run 下仍可跑接近循环（只跟踪、不推进）
-            if live and moving and not flight.manual_ok:
-                print("\n▌ 现在不是手动段（阶段=%s），不执行" % flight.stage, flush=True)
                 continue
             max_appr = float(getattr(a, "max_approach_s", 30.0) or 30.0)
             print("\n▌ 自动接近开始（单窗宽 ≥%d px ≈ %.0f m / 跟丢 / 按键 即停；最长 %.0f s）"
@@ -678,13 +686,13 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if live and k != "?":
                 flight.send(k)
             st.update({"cands": None, "tracker": None, "sel": None, "handoff": True})
-            print("\n▌ T 已转发 → 数字键**立即交还文豪**（他按数字选点）；我们的候选已清空",
+            print("\n▌ T 已转发 → 数字键**立即交还飞机/文豪**（选点 / yes <轨迹ID>）；我们的候选已清空",
                   flush=True)
             try:                              # 把画面上的编号也清掉，免得和文豪的序号混
                 _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
                           if st["frame"] is not None else (1920, 1080))
                 write_advice_yolo([], None, merge, None, None, _w, _h,
-                                  text="已交接 T（数字键交给文豪）")
+                                  text="已交接 T（数字键交给飞机/文豪）")
             except Exception:
                 pass
             continue
@@ -697,7 +705,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             try:
                 _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
                           if st["frame"] is not None else (1920, 1080))
-                write_advice_yolo([], None, merge, None, None, _w, _h, text="已窗户救援 G")
+                write_advice_yolo([], None, merge, None, None, _w, _h, text="已发 G（窗户救援）")
             except Exception:
                 pass
             continue
@@ -731,7 +739,7 @@ def main():
     ap.add_argument("--offline-video", default=None, help="离线素材：mp4（仿真/录像）")
     ap.add_argument("--offline-step", type=int, default=1, help="离线取帧步长")
     ap.add_argument("--remote-cmd", default=None,
-                    help="测试用：覆盖远端命令（默认 source…; bash ~/fly.sh）。"
+                    help="覆盖远端命令（默认 source…; bash ~/fly.sh；4→3 巡逻为 bash ~/fly_patrol.sh）。"
                          "冒烟测试填 'cat' 就能看到按键原样回来")
     a = ap.parse_args()
     live = bool(a.live)                      # 连不连飞机
