@@ -15,7 +15,7 @@
         T      转发 t + 清候选 + 置 handoff（之后数字键透传给飞机）
         G      转发 g + 清候选 + 置 handoff
   · 候选/锁定框写进 advice.json，gcs_gate 读它画到 8091 画面上
-  · 巡逻（#28）：T=开始/恢复巡逻  yes=确认红点移交  no=继续扫视  N=直接进模式  C=取消暂停
+  · 巡逻（#28）：T=开始/恢复巡逻  y+回车=确认红点  n+回车=继续扫视  N=直接进模式  C=取消暂停
 
 三种运行方式
     python scripts\\fly_console.py                       # 桌面演练：录像帧当相机，不连飞机
@@ -458,7 +458,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("  I = 检测出候选    1-9 = 选候选    J = 合并开关    O = 自动接近")
     print("  U = 前进 4 m（原来的）    N/P = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / 回车")
-    print("  巡逻(#28)：T 开始/恢复巡逻  yes 确认红点移交  no 继续扫视  N 直接进模式  C 取消暂停")
+    if live and not moving:
+        print("  ⚠ dry-run：飞机任务没在跑 → 按 T/G 只本地打印，看不到飞机的提示（要提示请 4→2 真动）")
+    print("  巡逻：T 开始/恢复  y+回车 确认红点  n+回车 继续  N 直接进模式  C 取消暂停")
     print("=" * 70, flush=True)
 
     while True:
@@ -686,8 +688,20 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if live and k != "?":
                 flight.send(k)
             st.update({"cands": None, "tracker": None, "sel": None, "handoff": True})
-            print("\n▌ T 已转发 → 数字键**立即交还飞机/文豪**（选点 / yes <轨迹ID>）；我们的候选已清空",
-                  flush=True)
+            if moving:
+                print("\n▌ T 已转发 → 数字键交给飞机 / 文豪（选点 / y <轨迹ID>）；我们的候选已清空",
+                      flush=True)
+                print("▌   → 接下来看飞机回显的提示（会打印在这里）：", flush=True)
+                print("▌      巡逻：『[巡逻] 前往 P1 / P1 扫视 x/8』", flush=True)
+                print("▌      发现红点 → 飞机打印『发现红点…请输 y 后回车』→ 输 y + 回车确认"
+                      "（y <ID> 指定）/ n + 回车继续", flush=True)
+                print("▌      M 暂停回手动 · N 直接进模式 · L 降落 · X 停桨 · G 冲刺确认", flush=True)
+                print("▌      若打印『这一次放弃：请在起飞点 A … 悬停』→ 还没到 A 或没停稳，"
+                      "稳住再按 T", flush=True)
+            else:
+                print("\n▌ T 已转发（**dry-run**）—— 远端是 cat，不会真的开始巡逻，也没有飞机提示；"
+                      "我们的候选已清空", flush=True)
+                print("▌   → 要看飞机提示 / 真巡逻：用菜单 4 → 2（真动，--allow-move）", flush=True)
             try:                              # 把画面上的编号也清掉，免得和文豪的序号混
                 _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
                           if st["frame"] is not None else (1920, 1080))
@@ -701,7 +715,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if live and k != "?":
                 flight.send(k)
             st.update({"cands": None, "tracker": None, "sel": None, "handoff": True})
-            print("\n▌ G 已转发（窗户救援）；我们的候选已清空", flush=True)
+            if moving:
+                print("\n▌ G 已转发（窗户救援）；我们的候选已清空", flush=True)
+            else:
+                print("\n▌ G 已转发（**dry-run**：远端是 cat，不会真的发）；我们的候选已清空",
+                      flush=True)
             try:
                 _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
                           if st["frame"] is not None else (1920, 1080))
