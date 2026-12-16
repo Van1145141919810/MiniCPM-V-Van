@@ -14,8 +14,10 @@
         Esc    退出控制台（不发给飞机）
         T      转发 t + 清候选 + 置 handoff（之后数字键透传给飞机）
         G      转发 g + 清候选 + 置 handoff
+        V      原样透传 → 飞机「手动段重设巡逻 A」（#35；仅真飞时有效）
   · 候选/锁定框写进 advice.json，gcs_gate 读它画到 8091 画面上
   · 巡逻（#28）：T=开始/恢复巡逻  y+回车=确认红点  n+回车=继续扫视  N=直接进模式  C=取消暂停
+  · 重设 A（#35）：手动段停稳后单独按 V（以当前位置/机头重设 A），再单独按 T 从头巡逻
 
 三种运行方式
     python scripts\\fly_console.py                       # 桌面演练：录像帧当相机，不连飞机
@@ -457,10 +459,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
           % ("连飞机" if live else "桌面演练", _inj))
     print("  I = 检测出候选    1-9 = 选候选    B = 合并开关    O = 自动接近")
     print("  U = 前进 4 m（原来的）    N/[ = 离线换帧    Esc = 退出")
-    print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / 回车")
+    print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / V / 回车")
     if live and not moving:
-        print("  ⚠ dry-run：飞机任务没在跑 → 按 T/G 只本地打印，看不到飞机的提示（要提示请 4→2 真动）")
-    print("  巡逻：T 开始/恢复  y+回车 确认红点  n+回车 继续  N 直接进模式  C 取消暂停")
+        print("  ⚠ dry-run：飞机任务没在跑 → 按 T/G/L/X/M/V 只本地打印/回显，看不到飞机提示（要提示请 4→2 真动）")
+    print("  巡逻：T 开始/恢复  y+回车 确认红点  n+回车 继续  N 直接进模式  C 取消暂停  V 重设 A（手动段，真飞）")
     print("=" * 70, flush=True)
 
     while True:
@@ -730,9 +732,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         # ---- 其余：一律透传 ----
         if live and k and k != "?":
             flight.send(k)
-            if (not moving) and k in ("l", "x", "m"):
-                print("▌ dry-run：%s 只是回显（没有飞机任务，不会真降落 / 停桨 / 暂停）"
-                      % {"l": "L", "x": "X", "m": "M"}[k], flush=True)
+            if (not moving) and k in ("l", "x", "m", "v"):
+                _hint = {"l": "L 降落", "x": "X 停桨", "m": "M 暂停", "v": "V 重设巡逻 A"}
+                print("▌ dry-run：%s 只是回显（没有飞机任务，不会真的生效）" % _hint[k],
+                      flush=True)
 
 
 def main():
