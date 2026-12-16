@@ -730,6 +730,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         # ---- 其余：一律透传 ----
         if live and k and k != "?":
             flight.send(k)
+            if (not moving) and k in ("l", "x", "m"):
+                print("▌ dry-run：%s 只是回显（没有飞机任务，不会真降落 / 停桨 / 暂停）"
+                      % {"l": "L", "x": "X", "m": "M"}[k], flush=True)
 
 
 def main():
