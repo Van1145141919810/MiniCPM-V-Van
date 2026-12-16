@@ -7,7 +7,7 @@
   · 本地键（自己消费、不转发；其余键**全部原样转发**给飞机）：
         I      8091 取图 → YOLO(8098) 检测窗户候选
         1-9    候选有效期内选候选（窗口外 / 已交接时透传）
-        H      合并开关
+        K      合并开关
         O      自动接近（手动段；已交接或不在手动段时透传 —— 巡逻的 no 用）
         U      前进 4 m（手动段）
         N / P  离线换帧（仅离线演练；--live 时透传）
@@ -359,7 +359,7 @@ def grab_frame(live, offline_frames, idx):
 
 
 # ══════════════════════════════════════════════════════════════════
-# 新交互（YOLO）：I 检测 → 1-9 选 → H 合并 → O 自动接近 → U 4m 步进
+# 新交互（YOLO）：I 检测 → 1-9 选 → K 合并 → O 自动接近 → U 4m 步进
 #   其余键**全部原样透传**给远端（WASD/RF/QE/空格/T/G/M/L/X/Y/回车…）
 # ══════════════════════════════════════════════════════════════════
 def _yolo_offline_frames(video, start=0.45, step=1):
@@ -431,7 +431,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             w = c.window_width_px()
             print("▌   #%-2d score %.2f  单窗宽 %4.0f px  估距 %5.1f m  成员 %d"
                   % (c.no, c.score, w, F_PX * WIN_M / max(1.0, w), len(c.members)), flush=True)
-        print("▌   → 按数字键选一个；H 切换合并；其余键照常透传给飞机", flush=True)
+        print("▌   → 按数字键选一个；K 切换合并；其余键照常透传给飞机", flush=True)
         # 候选歧义提示（借鉴文豪 DOT_SEL_RATIO=0.7：第二名分数接近第一名时别瞎选）
         if len(cl.cands) >= 2:
             s1, s2 = cl.cands[0].score, cl.cands[1].score
@@ -455,7 +455,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("=" * 70)
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
           % ("连飞机" if live else "桌面演练", _inj))
-    print("  I = 检测出候选    1-9 = 选候选    H = 合并开关    O = 自动接近")
+    print("  I = 检测出候选    1-9 = 选候选    K = 合并开关    O = 自动接近")
     print("  U = 前进 4 m（原来的）    N/P = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / 回车")
     if live and not moving:
@@ -521,8 +521,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if live and k != "?":
                 flight.send(k)
             continue
-        # ---- H：合并开关 ----
-        if k == "h":
+        # ---- K：合并开关 ----
+        if k == "k":
             merge = not merge
             print("\n▌ 合并 → %s（已取消锁定，需重新按数字）" % ("开" if merge else "关"),
                   flush=True)
