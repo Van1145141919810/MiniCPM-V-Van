@@ -35,6 +35,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -58,6 +59,7 @@ from mcpv.tracker_adv import AdvTracker      # noqa: E402  KF + ByteTrack 两段
 SSH_KEY = str(Path.home() / ".ssh" / "dsh_drone")
 DRONE = "visbot@192.168.2.20"
 SNAP_RAW = "http://127.0.0.1:8091/snapshot.jpg?src=raw&w=0&q=90"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")   # #36 起飞机终端会用 ANSI 擦行/上移/清屏
 
 # ── 按键注入参数（跟文豪的手动段对齐；改这里）──────────────────────
 TELEOP_XY_SPEED = 1.6      # m/s，档案 演示优化.conf 里的值
@@ -263,6 +265,10 @@ class Flight(object):
         env = dict(os.environ)
         for k in ("TMUX", "STY", "TERM_PROGRAM", "VSCODE_IPC_HOOK_CLI"):
             env.pop(k, None)
+        # #36：飞机终端默认会在底部画 ANSI 状态面板（擦行/上移/清屏）。我们是行式日志
+        # 控制台，面板会把滚动输出打乱 → TERM=dumb 让 configure_terminal_output() 不装面板，
+        # 走原来的纯日志输出（sshd 的 pty TERM 由 ssh 客户端本地 env 传）。
+        env["TERM"] = "dumb"
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, env=env, bufsize=1,
                                   text=True, encoding="utf-8", errors="replace")
@@ -295,8 +301,11 @@ class Flight(object):
             if self._stop:
                 return
             s = line.rstrip("\r\n")
+            s = _ANSI_RE.sub("", s)        # 兜底：万一还是收到控制序列，剥掉再打印
             # 过滤 pty 回显：整行只有同一个键字符
             if len(s) > 8 and len(set(s)) == 1 and s[0] in "wasdrfqetlgmyx 12345":
+                continue
+            if not s.strip():
                 continue
             self._scan(s)
             print(s, flush=True)
