@@ -40,7 +40,7 @@ echo     3  参数预览      dry-run：只打印生效参数，不飞
 echo     6  流程演练      sim：不接飞机，练手（约 45 秒）
 echo.
 echo   【三、飞】
-echo     4  起飞          飞行控制台（I 检测 / 数字选 / O 接近 / T 交接；弹新窗口，输入 yes 确认）
+echo     4  起飞          飞行控制台（I 检测 / O 接近 / T 交接；巡逻也在里面：档案勾了巡逻就自动带）
 echo.
 echo   【四、看】
 echo     8  看状态        卡住时先看这个：回包 Hz / 检测日志 / tmux
@@ -193,9 +193,9 @@ set "SITE="
 set /p SITE=  档案名（直接回车 = 演示优化）:
 if not defined SITE set "SITE=演示优化"
 echo.
-%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && python3 stage14_mission.py --site %SITE% --dry-run 2>&1 | tail -26"
+%SSH% "bash ~/cpmvbyhuang/dryrun.sh '%SITE%'"
 echo.
-echo  重点看三行：xy_radius / z_high / 阶段包络速度。数字不对就别飞。
+echo  重点看：巡逻档案会在前面多打「巡逻路线 / 总航程 / 扫描」；其余看 模式 / 高度 / 水平范围 / 阶段包络速度。数字不对就别飞。
 echo.
 pause & goto menu
 
@@ -211,20 +211,19 @@ echo    前提（缺一步都飞不起来）：
   echo      1) [选 2 真动才需要] 网页里点过「生成 fly.sh」，而且没超过 60 秒
   echo      2) [选 2 真动才需要] 下面弹出的新窗口里，输入 yes 再回车
 echo      3) 你手上有遥控器，随时能接管
-  echo      4) [选 3 巡逻] 网页里勾选「启用巡逻」并保存过档案
+  echo      4) [要飞巡逻] 网页「起飞配置」勾「启用巡逻」+ 填航点 + 保存档案
 echo.
 echo    飞完记得回本菜单按 5 收尾，否则飞机上的进程一直挂着。
 echo  ============================================================
 echo    注入模式：
   echo      1 = dry-run：完全不动飞机 —— 不跑 fly.sh、不 arm、不起飞；U/O 只打印   ^<-- 先试这个
   echo      2 = 真动：跑 fly.sh（arm + 起飞）+ 真的注入按键（要再输 MOVE 确认）
-  echo      3 = 巡逻飞：按档案航线自动飞（网页要先勾「启用巡逻」+ 填航点 + 保存）
+  echo          （档案勾了「启用巡逻」→ 网页生成的 fly.sh 自动带 --patrol-live：巡逻+红点追踪一体）
 echo  ============================================================
 echo.
 set "DM="
-set /p DM=  选 1 / 2 / 3（直接回车 = 1）: 
+set /p DM=  选 1 / 2（直接回车 = 1）: 
 if not defined DM set "DM=1"
-if "%DM%"=="3" goto fly_patrol
 if "%DM%"=="2" goto fly_move
 start "飞行 - I 看 / U 走 / T 交接 / G 冲刺" cmd /k "%PY%" scripts\fly_console.py --live
 echo.
@@ -244,37 +243,6 @@ echo.
 echo    新窗口已弹出（真动模式）。这个菜单窗口留着别关。
 echo.
 pause & goto menu
-
-:fly_patrol
-echo.
-echo  *** 巡逻飞（档案必须已在网页启用巡逻）***
-echo    1) 网页「起飞配置」：勾「启用巡逻」+ 填航点 / 速度 / 扫视步长 / 悬停时长
-echo       看到「航点与边界校验通过」再保存档案
-echo    2) 起飞后在 A 点悬停，按 T 开始巡逻（按航线飞 + 360 度扫视记录红点）
-echo    3) 全程可 M 回手动 / L 降落 / X 停桨
-echo.
-set "PS="
-set /p PS=  档案名（直接回车 = 演示优化）: 
-if not defined PS set "PS=演示优化"
-echo.
-echo  [校验] 在飞机上跑 --patrol-live --dry-run ...
-echo.
-"%PY%" scripts\setup_patrol.py "%PS%"
-if errorlevel 1 goto fly_patrol_bad
-echo.
-set "OK="
-set /p OK=  输入 GO 回车开始巡逻（其它 = 取消）: 
-if /i not "%OK%"=="GO" (echo    已取消 ^& timeout /t 3 /nobreak ^>nul ^& goto menu)
-start "巡逻 - I 看 / T 开始巡逻 / M 回手动 / L 降落" cmd /k "%PY%" scripts\fly_console.py --live --allow-move --remote-cmd "bash ~/fly_patrol.sh"
-echo.
-echo    新窗口已弹出（巡逻模式）。这个菜单窗口留着别关。
-echo.
-pause ^& goto menu
-
-:fly_patrol_bad
-echo.
-echo    校验没通过，已中止（看上面的提示）。
-pause ^& goto menu
 
 rem ============================================================
 rem  5. 收尾
@@ -325,7 +293,7 @@ if "%S%"=="2" (set SC=dash_reddot) else (set SC=dock_reddot)
 echo.
 echo  场景 %SC%：下面会一直滚日志，跑完自己停，别按 Ctrl+C。
 echo.
-%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/s14 && timeout 200 python3 -u sim/run_sim.py %SC% --set GATE_DOCK_HOLD_S=3.0 --set GATE_REFINE_WAIT_S=0.5 2>&1"
+%SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/UAV_vision && timeout 200 python3 -u sim/run_sim.py %SC% --set GATE_DOCK_HOLD_S=3.0 --set GATE_REFINE_WAIT_S=0.5 2>&1"
 echo.
 pause & goto menu
 
