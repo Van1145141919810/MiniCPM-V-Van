@@ -3,14 +3,14 @@
 
 它干什么
 ──────────────────────────────────────────────────────────────
-  · 独占一个 SSH 会话跑飞行脚本（默认 source…; bash ~/fly.sh；4→3 巡逻时是 ~/fly_patrol.sh）
+  · 独占一个 SSH 会话跑飞行脚本（默认 source…; bash ~/fly.sh）
   · 本地键（自己消费、不转发；其余键**全部原样转发**给飞机）：
         I      8091 取图 → YOLO(8098) 检测窗户候选
         1-9    候选有效期内选候选（窗口外 / 已交接时透传）
         B      合并开关
         O      自动接近（手动段；已交接或不在手动段时透传 —— 巡逻的 no 用）
         U      前进 4 m（手动段）
-        N / P  离线换帧（仅离线演练；--live 时透传）
+        N / [  离线换帧（仅离线演练；--live 时透传）；P 已空出给飞机/文豪
         Esc    退出控制台（不发给飞机）
         T      转发 t + 清候选 + 置 handoff（之后数字键透传给飞机）
         G      转发 g + 清候选 + 置 handoff
@@ -456,7 +456,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
           % ("连飞机" if live else "桌面演练", _inj))
     print("  I = 检测出候选    1-9 = 选候选    B = 合并开关    O = 自动接近")
-    print("  U = 前进 4 m（原来的）    N/P = 离线换帧    Esc = 退出")
+    print("  U = 前进 4 m（原来的）    N/[ = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / 回车")
     if live and not moving:
         print("  ⚠ dry-run：飞机任务没在跑 → 按 T/G 只本地打印，看不到飞机的提示（要提示请 4→2 真动）")
@@ -678,7 +678,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             st["frame"] = offline_frames[st["idx"]][1]["clean"]
             print("▌ 换到 %s" % offline_frames[st["idx"]][0], flush=True)
             continue
-        if k == "p" and not live:
+        if k == "[" and not live:
             st["idx"] = (st["idx"] - 1) % len(offline_frames)
             st["frame"] = offline_frames[st["idx"]][1]["clean"]
             print("▌ 换到 %s" % offline_frames[st["idx"]][0], flush=True)
