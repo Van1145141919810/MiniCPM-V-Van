@@ -483,6 +483,26 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("  巡逻：T 开始/恢复  y+回车 确认红点  n+回车 继续  N 直接进模式  C 取消暂停  V 重设 A（手动段，真飞）")
     print("=" * 70, flush=True)
 
+    def _bg_detect(_img, _tag):
+        """后台跑一次 YOLO 检测（线程），主循环继续读键；结果下一轮循环打印。
+        2026-12-17: 以前 I/B 都是同步跑 yf.detect（超时 30s+重试 30s），期间按 L / 空格 / WASD 全部失效。"""
+        if st.get("det_busy"):
+            print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
+            return False
+        st["det_busy"] = True
+        _t0 = time.time()
+
+        def _det_worker():
+            try:
+                _r = do_detect(_img)
+            finally:
+                st["det_done"] = (_r, _tag, _t0)
+                st["det_busy"] = False
+
+        threading.Thread(target=_det_worker, daemon=True).start()
+        print("▌ 检测中…（后台进行，期间按键照常响应；YOLO 冷启动第一次约 10 s）", flush=True)
+        return True
+
     while True:
         # 检测结果（I 键在后台线程里跑，检测期间按键照常响应；2026-12-17）
         if st.get("det_done") is not None:
@@ -509,23 +529,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 continue
             st["frame"] = img
             st["handoff"] = False        # 重新按 I = 重新进入"我们选点"阶段
-            if st.get("det_busy"):
-                print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
-                continue
-            t0 = time.time()
-            st["det_busy"] = True
-
-            def _det_worker(_img=img, _tag=tag, _t0=t0):
-                # ★ 2026-12-17: 以前在这里同步调 yf.detect（最长 60 s）→ 主循环读不到键，
-                #   期间按 L / 空格 / WASD 全部失效（flight_0046 实测）。改后台线程。
-                try:
-                    _r = do_detect(_img)
-                finally:
-                    st["det_done"] = (_r, _tag, _t0)
-                    st["det_busy"] = False
-
-            threading.Thread(target=_det_worker, daemon=True).start()
-            print("▌ 检测中…（后台进行，期间按键照常响应；YOLO 冷启动第一次约 10 s）", flush=True)
+            _bg_detect(img, tag)
             continue
         # ---- 数字：候选有效期内=选候选；否则**照旧透传**（远端 1-5 是选点）----
         if k.isdigit() and k != "0":
@@ -567,7 +571,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             print("\n▌ 合并 → %s（已取消锁定，需重新按数字）" % ("开" if merge else "关"),
                   flush=True)
             if st["frame"] is not None:
-                do_detect(st["frame"])
+                _bg_detect(st["frame"], "合并重检")
             continue
         # ---- U：前进 4 米（沿用原逻辑；有锁定目标时用跟踪框给建议）----
         if k == "u":
@@ -654,7 +658,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         continue
                     st["frame"] = img
                     # ★ 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标
-                    r = yf.detect(img, conf=0.05, merge=merge, merge_gap=a.merge_gap)
+                    try:
+                        r = yf.detect(img, conf=0.05, merge=merge, merge_gap=a.merge_gap, timeout=8.0)
+                    except Exception as e:
+                        # 2026-12-17: O 自动接近里 detect 超时/断开要退出循环回主循环（不再崩、按键恢复）
+                        reason = "YOLO 检测失败: %s: %s" % (type(e).__name__, e)
+                        break
                     high = [b for b in r["boxes"] if b[4] >= a.yolo_conf]
                     low = [b for b in r["boxes"] if 0.05 <= b[4] < a.yolo_conf]
                     ok, tsrc = tr.update(high, low)
