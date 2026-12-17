@@ -451,7 +451,15 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                       % (s1, s2), flush=True)
 
     def do_detect(frame, quiet=False):
-        r = yf.detect(frame, conf=a.yolo_conf, merge=merge, merge_gap=a.merge_gap)
+        try:
+            r = yf.detect(frame, conf=a.yolo_conf, merge=merge, merge_gap=a.merge_gap)
+        except Exception as e:
+            # 2026-12-17: YOLO 服务超时/断开时以前会直接抛出去 → run_yolo_loop 整段崩、控制台退出、
+            # 按键全失效（实测 flight_0046）。检测失败只提示，不崩控制台。
+            print("\n▌ ⚠ YOLO 检测失败（服务超时/断开）: %s: %s —— 已忽略，控制台继续；稍后按 I 重试"
+                  % (type(e).__name__, e), flush=True)
+            push_advice(ms={}, text="YOLO 检测失败，已忽略")
+            return None
         st["cands"] = CandidateList(r, merge=merge, topk=9)
         st["sel"], st["tracker"], st["t_sel"] = None, None, 0.0
         if not quiet:
@@ -496,6 +504,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             st["handoff"] = False        # 重新按 I = 重新进入"我们选点"阶段
             t0 = time.time()
             r = do_detect(img)
+            if r is None:
+                continue
             print("▌ 看图（%s）端到端 %.0f ms" % (tag, (time.time() - t0) * 1000), flush=True)
             continue
         # ---- 数字：候选有效期内=选候选；否则**照旧透传**（远端 1-5 是选点）----

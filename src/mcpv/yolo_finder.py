@@ -143,6 +143,29 @@ class YoloFinder(object):
             raise RuntimeError("检测失败: %s" % r.get("err"))
         return r
 
+    def _kill_port_owner(self):
+        """worker 不是本进程拉起的（start_yolo.bat 独立启动）时 self.proc 为 None → 按端口找 PID 杀掉。"""
+        try:
+            out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=8).stdout
+        except Exception:
+            return False
+        killed = False
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(":%d" % self.port) and parts[3].upper() == "LISTENING":
+                try:
+                    pid = int(parts[4])
+                except Exception:
+                    continue
+                if pid == os.getpid():
+                    continue
+                try:
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=8)
+                    killed = True
+                except Exception:
+                    pass
+        return killed
+
     def restart(self, wait_s=60.0):
         """服务卡死（常见：闲置很久后 CUDA 上下文失效）→ 杀掉重拉一次。"""
         self.close()
@@ -155,6 +178,11 @@ class YoloFinder(object):
                     self.proc.kill()
         except Exception:
             pass
+        if self.proc is None:
+            # 2026-12-17: worker 可能是 start_yolo.bat 起的（self.proc 是 None）→ 以前根本杀不掉，
+            # 重试还会打到同一个卡死的服务 → 再次超时 → 控制台崩（flight_0046 实测）。现在按端口杀。
+            self._kill_port_owner()
+            time.sleep(0.5)
         self.proc = None
         self.sock = None
         self._buf = b""
