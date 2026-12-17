@@ -402,7 +402,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     blind_max = float(getattr(a, "blind_push", 2.0) or 0.0)   # 最后几米盲走上限（0=关）
     watchdog = bool(getattr(a, "watchdog", True))            # "3 秒没接近"看门狗（真机默认开）
     st = {"cands": None, "tracker": None, "sel": None, "idx": 0,
-          "frame": None, "t_sel": 0.0, "quit": False, "t_adv": 0.0, "handoff": False}
+          "frame": None, "t_sel": 0.0, "quit": False, "t_adv": 0.0, "handoff": False,
+          "det_busy": False, "det_done": None}
 
     def grab():
         if live:
@@ -483,6 +484,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("=" * 70, flush=True)
 
     while True:
+        # 检测结果（I 键在后台线程里跑，检测期间按键照常响应；2026-12-17）
+        if st.get("det_done") is not None:
+            _r, _tag, _t0 = st["det_done"]
+            st["det_done"] = None
+            if _r is not None:
+                print("▌ 看图（%s）端到端 %.0f ms" % (_tag, (time.time() - _t0) * 1000), flush=True)
         k = keys.get()
         if k is None:
             time.sleep(0.01)
@@ -502,11 +509,23 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 continue
             st["frame"] = img
             st["handoff"] = False        # 重新按 I = 重新进入"我们选点"阶段
-            t0 = time.time()
-            r = do_detect(img)
-            if r is None:
+            if st.get("det_busy"):
+                print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
                 continue
-            print("▌ 看图（%s）端到端 %.0f ms" % (tag, (time.time() - t0) * 1000), flush=True)
+            t0 = time.time()
+            st["det_busy"] = True
+
+            def _det_worker(_img=img, _tag=tag, _t0=t0):
+                # ★ 2026-12-17: 以前在这里同步调 yf.detect（最长 60 s）→ 主循环读不到键，
+                #   期间按 L / 空格 / WASD 全部失效（flight_0046 实测）。改后台线程。
+                try:
+                    _r = do_detect(_img)
+                finally:
+                    st["det_done"] = (_r, _tag, _t0)
+                    st["det_busy"] = False
+
+            threading.Thread(target=_det_worker, daemon=True).start()
+            print("▌ 检测中…（后台进行，期间按键照常响应；YOLO 冷启动第一次约 10 s）", flush=True)
             continue
         # ---- 数字：候选有效期内=选候选；否则**照旧透传**（远端 1-5 是选点）----
         if k.isdigit() and k != "0":
