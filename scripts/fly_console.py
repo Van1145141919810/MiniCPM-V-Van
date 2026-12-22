@@ -485,7 +485,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
 
     def _bg_detect(_img, _tag):
         """后台跑一次 YOLO 检测（线程），主循环继续读键；结果下一轮循环打印。
-        2026-12-17: 以前 I/B 都是同步跑 yf.detect（超时 30s+重试 30s），期间按 L / 空格 / WASD 全部失效。"""
+        2026-12-17: 以前 I/B 都是同步跑 yf.detect（超时 30s+重试 30s），期间按 L / 空格 / WASD 全部失效。
+        2026-12-22: 取图（HTTP 8091，最多 5 s 超时）也放进后台；异常也不让 det_busy 卡死。"""
         if st.get("det_busy"):
             print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
             return False
@@ -493,10 +494,28 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         _t0 = time.time()
 
         def _det_worker():
+            _r = None
+            _tag_out = _tag
             try:
-                _r = do_detect(_img)
+                _i = _img
+                if _i is None:                       # I 键：取图也放后台（grab_frame 自带 5 s 超时）
+                    try:
+                        _i, _tag_out = grab()
+                    except Exception as e:
+                        print("\n▌ 取图失败: %s: %s" % (type(e).__name__, e), flush=True)
+                        return
+                    if _i is None:
+                        print("\n▌ 取到空图", flush=True)
+                        return
+                    st["frame"] = _i
+                _r = do_detect(_i)
+            except Exception as e:
+                # 例如 yf.detect 返回结构异常导致 CandidateList 报错：只提示，不崩控制台，
+                # 并且必须走到 finally 把 det_busy 清掉（否则之后按 I 永远说"上一次还在跑"）。
+                print("\n▌ 检测后处理异常（已忽略，控制台继续）: %s: %s"
+                      % (type(e).__name__, e), flush=True)
             finally:
-                st["det_done"] = (_r, _tag, _t0)
+                st["det_done"] = (_r, _tag_out, _t0)
                 st["det_busy"] = False
 
         threading.Thread(target=_det_worker, daemon=True).start()
@@ -504,6 +523,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         return True
 
     while True:
+        if st.get("quit"):                 # U 注入中 / O 自动接近中按 Esc 置的退出标记（以前设了没人看）
+            print("\n▌ 退出控制台（飞机保持当前状态）", flush=True)
+            break
         # 检测结果（I 键在后台线程里跑，检测期间按键照常响应；2026-12-17）
         if st.get("det_done") is not None:
             _r, _tag, _t0 = st["det_done"]
@@ -519,17 +541,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             break
         # ---- I：检测 ----
         if k == "i":
-            try:
-                img, tag = grab()
-            except Exception as e:
-                print("\n▌ 取图失败: %s: %s" % (type(e).__name__, e), flush=True)
+            if st.get("det_busy"):
+                print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
                 continue
-            if img is None:
-                print("\n▌ 取到空图", flush=True)
-                continue
-            st["frame"] = img
             st["handoff"] = False        # 重新按 I = 重新进入"我们选点"阶段
-            _bg_detect(img, tag)
+            _bg_detect(None, None)       # 取图（8091）+ 检测全在后台线程 → 主循环继续读键
             continue
         # ---- 数字：候选有效期内=选候选；否则**照旧透传**（远端 1-5 是选点）----
         if k.isdigit() and k != "0":
@@ -605,6 +621,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if live and (st.get("handoff") or (moving and not flight.manual_ok)):
                 if live and k != "?":
                     flight.send(k)
+                continue
+            if st.get("det_busy"):
+                # 2026-12-22: yf(YoloFinder) 共用一个 socket，不线程安全 —— 后台检测没完时不能再来一个 detect
+                print("\n▌ 后台检测还在跑 —— 等「看图」结果出来再按 O（按键照常转发）", flush=True)
                 continue
             tr = st["tracker"]
             if tr is None:
