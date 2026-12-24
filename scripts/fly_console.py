@@ -363,7 +363,7 @@ def grab_frame(live, offline_frames, idx):
         k, f = offline_frames[idx]
         return f["clean"], "帧%d %.1fm" % (k, f.get("_z", 0))
     import urllib.request
-    with urllib.request.urlopen(SNAP_RAW, timeout=5) as r:
+    with urllib.request.urlopen(SNAP_RAW, timeout=3) as r:   # 2026-12-24: 5→3 s（O 在主循环里读图，超时别太长）
         raw = r.read()
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     # 2026-11-26 修：8091?src=raw 是**并排双目** 3840x1080，而 window_finder 的
@@ -545,6 +545,23 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         if k is None:
             time.sleep(0.01)
             continue
+        if st.get("sweep_active"):
+            # 环视在后台线程转（2026-12-24）：主循环始终在读键 → 任何键都让环视停转；
+            # 'l' 等飞行键照常往下透传给飞机（保证“任何时候 L 都能降落”）。
+            _sev = st.get("sweep_stop")
+            if _sev is not None and not _sev.is_set():
+                _sev.set()
+                print("\n▌ 环视：收到按键 %r → 停止转（该键照常处理）" % k, flush=True)
+            if k == "\x1b":
+                _t0 = time.time()
+                while st.get("sweep_active") and time.time() - _t0 < 1.0:
+                    time.sleep(0.02)
+                print("\n▌ 退出控制台（飞机保持当前状态）")
+                break
+            if k in "iubogt" or (k.isdigit() and k != "0"):
+                print("▌ 环视正在停：这个键先不处理，等它停完再按", flush=True)
+                continue
+            # 其它键（l / w a s d r f q e / 空格 / ...）→ 走下面的正常处理（透传给飞机）
         if k == "\x1b":
             print("\n▌ 退出控制台（飞机保持当前状态）")
             break
@@ -598,10 +615,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if st["frame"] is not None:
                 _bg_detect(st["frame"], "合并重检")
             continue
-        # ---- U：环视巡逻（2026-12-24 按用户要求：取消原来的“前进 4 m”）--------
-        #   手动段原地 45° 一档扫一圈：每档转完停稳 → 连拍 2 帧 YOLO → 有“像窗户”的候选就停，
-        #   把这一档的候选编号打印出来（接原来的 数字选 → O 自动接近 → T 交接）。
-        #   第 0 档先看当前视野（不转）。任何键中断。I 仍然是单帧检测。
+        # ---- U：环视巡逻（2026-12-24）----------------------------------------
+        #   手动段原地 45° 一档扫一圈找窗。整个扫描在**后台线程**里做 → 主循环一直读键：
+        #   任何键都会给环视发停止信号；'l' 等飞行键照常透传给飞机（任何时刻 L 都能降落）。
+        #   每档：右转 45°(e) → 停稳 → 连拍 2 帧 YOLO → score/窗宽达标且两帧都命中 → 停并出编号
+        #   （接 数字选 → O 自动接近 → T 交接）。第 0 档先看当前视野（不转）。I 仍是单帧检测。
         if k == "u":
             if live and moving and not flight.manual_ok:
                 print("\n▌ 现在不是手动段（阶段=%s），不执行环视" % flight.stage, flush=True)
@@ -610,94 +628,108 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 print("\n▌ 环视巡逻需要真飞（--live --allow-move）；当前是%s，不注入"
                       "（单帧检测按 I）" % ("dry-run" if live else "离线演练"), flush=True)
                 continue
+            if st.get("sweep_active"):
+                print("\n▌ 上一轮环视还在停 —— 稍等一下再按 U", flush=True)
+                continue
             if st.get("det_busy"):
                 print("\n▌ 后台检测还在跑 —— 等「看图」结果出来再按 U（按键照常转发）",
                       flush=True)
                 continue
             turn_s = math.radians(SWEEP_STEP_DEG) / TELEOP_YAW_RATE
             n_steps = int(round(360.0 / SWEEP_STEP_DEG))
-            print("\n▌ 环视巡逻开始：原地右转，每档 %.0f°（%.1f s）、停稳 %.1f s 连拍 2 帧；"
+            print("\n▌ 环视巡逻开始（后台转）：原地右转，每档 %.0f°（%.1f s）、停稳 %.1f s 连拍 2 帧；"
                   "最多 %d 档（≈%.0f s）"
                   % (SWEEP_STEP_DEG, turn_s, SWEEP_SETTLE_S, n_steps,
                      turn_s * (n_steps - 1) + SWEEP_SETTLE_S * n_steps), flush=True)
             print("▌   判据：候选 score≥%.2f 且单窗宽≥%d px，连拍 2 帧都命中就停；任何键即停"
-                  % (SWEEP_MIN_SCORE, SWEEP_MIN_W_PX), flush=True)
-            sweep_hit = None
-            sweep_cl = None
-            aborted = None
-            for si in range(n_steps):
-                if si > 0:                       # 第 0 档先看当前视野，不转
-                    stt, kk = flight.burst("e", turn_s, keypoll=keys.get)   # e = 右转
-                    if stt == "key":
-                        aborted = kk
-                        break
-                t_wait = time.time() + SWEEP_SETTLE_S
-                while time.time() < t_wait:      # 停稳：等机身停住 / 画面清楚；期间按键也能停
-                    kk = keys.get()
-                    if kk:
-                        aborted = kk
-                        break
-                    time.sleep(0.02)
-                if aborted is not None:
-                    break
-                hits = []
-                last_cl = None
-                for j in range(2):               # 连拍 2 帧
-                    try:
-                        img, tag = grab()
-                    except Exception as e:
-                        print("\n▌ 环视：取图失败 %s: %s" % (type(e).__name__, e), flush=True)
-                        img = None
-                    if img is None:
-                        hits.append(False)
-                    else:
-                        st["frame"] = img
-                        try:
-                            r = yf.detect(img, conf=a.yolo_conf, merge=merge,
-                                          merge_gap=a.merge_gap)
-                        except Exception as e:
-                            print("\n▌ 环视：YOLO 检测失败 %s: %s —— 这一档不算命中"
-                                  % (type(e).__name__, e), flush=True)
-                            hits.append(False)
-                        else:
-                            cl = CandidateList(r, merge=merge, topk=9)
-                            last_cl = cl
-                            good = [c for c in cl.cands if c.score >= SWEEP_MIN_SCORE
-                                    and c.window_width_px() >= SWEEP_MIN_W_PX]
-                            hits.append(bool(good))
-                    if j == 0:                   # 两帧之间稍等（也让按键有机会中断）
-                        kk = keys.get()
-                        if kk:
-                            aborted = kk
+                  "（L 随时透传）" % (SWEEP_MIN_SCORE, SWEEP_MIN_W_PX), flush=True)
+            stop_evt = threading.Event()
+            st["sweep_active"] = True
+            st["sweep_stop"] = stop_evt
+
+            def _sweep_worker():
+                found = None
+                aborted = False
+                try:
+                    for si in range(n_steps):
+                        if stop_evt.is_set():
+                            aborted = True
                             break
-                        time.sleep(0.15)
-                if aborted is not None:
-                    break
-                if len(hits) == 2 and hits[0] and hits[1]:
-                    sweep_hit = si
-                    sweep_cl = last_cl
-                    break
-                print("▌   环视：第 %d/%d 档（已转 %.0f°）没看到像窗户的"
-                      % (si + 1, n_steps, si * SWEEP_STEP_DEG), flush=True)
-            if aborted is not None:
-                print("\n▌ ★ 环视被 %r 打断 —— 已停" % aborted, flush=True)
-                if aborted == "\x1b":
-                    st["quit"] = True
-                elif aborted and aborted != "?":
-                    flight.send(aborted)
-                continue
-            if sweep_hit is None:
-                print("\n▌ 环视巡逻：转了一圈（%d 档）没发现像窗户的候选 —— "
-                      "可 WASD 手动挪一下再按 U，或按 I 单帧检测" % n_steps, flush=True)
-                continue
-            st["cands"] = sweep_cl
-            st["sel"], st["tracker"], st["t_sel"] = None, None, 0.0
-            st["handoff"] = False                # 回到“我们自己选候选”阶段（数字可选）
-            show_cands(sweep_cl, "环视候选（第 %d/%d 档）" % (sweep_hit + 1, n_steps))
-            push_advice(text="环视：%d 个候选" % len(sweep_cl.cands))
-            print("▌   → 按数字选候选 → O 自动接近 → 到 %.0f m 左右按 T 交接" % stop_m,
-                  flush=True)
+                        if si > 0:               # 第 0 档先看当前视野，不转
+                            stt, kk = flight.burst(
+                                "e", turn_s,
+                                keypoll=lambda: "stop" if stop_evt.is_set() else None)
+                            if stt == "key":
+                                aborted = True
+                                break
+                        t_wait = time.time() + SWEEP_SETTLE_S
+                        while time.time() < t_wait:   # 停稳：等机身停住 / 画面清楚
+                            if stop_evt.is_set():
+                                aborted = True
+                                break
+                            time.sleep(0.02)
+                        if aborted:
+                            break
+                        hits = []
+                        last_cl = None
+                        for j in range(2):           # 连拍 2 帧
+                            if stop_evt.is_set():
+                                break
+                            try:
+                                img, tag = grab()
+                            except Exception as e:
+                                print("\n▌ 环视：取图失败 %s: %s" % (type(e).__name__, e),
+                                      flush=True)
+                                img = None
+                            if img is None:
+                                hits.append(False)
+                            else:
+                                st["frame"] = img
+                                try:
+                                    r = yf.detect(img, conf=a.yolo_conf, merge=merge,
+                                                  merge_gap=a.merge_gap)
+                                except Exception as e:
+                                    print("\n▌ 环视：YOLO 检测失败 %s: %s —— 这一档不算命中"
+                                          % (type(e).__name__, e), flush=True)
+                                    hits.append(False)
+                                else:
+                                    cl = CandidateList(r, merge=merge, topk=9)
+                                    last_cl = cl
+                                    good = [c for c in cl.cands
+                                            if c.score >= SWEEP_MIN_SCORE
+                                            and c.window_width_px() >= SWEEP_MIN_W_PX]
+                                    hits.append(bool(good))
+                            if j == 0:
+                                time.sleep(0.15)
+                        if stop_evt.is_set():
+                            aborted = True
+                            break
+                        if len(hits) == 2 and hits[0] and hits[1]:
+                            found = si
+                            st["cands"] = last_cl
+                            st["sel"], st["tracker"], st["t_sel"] = None, None, 0.0
+                            st["handoff"] = False
+                            show_cands(last_cl, "环视候选（第 %d/%d 档）" % (si + 1, n_steps))
+                            push_advice(text="环视：%d 个候选" % len(last_cl.cands))
+                            print("▌   → 按数字选候选 → O 自动接近 → 到 %.0f m 左右按 T 交接"
+                                  % stop_m, flush=True)
+                            break
+                        print("▌   环视：第 %d/%d 档（已转 %.0f°）没看到像窗户的"
+                              % (si + 1, n_steps, si * SWEEP_STEP_DEG), flush=True)
+                except Exception as e:
+                    print("\n▌ 环视：异常 %s: %s —— 已停" % (type(e).__name__, e), flush=True)
+                finally:
+                    st["sweep_active"] = False
+                if found is None:
+                    if aborted:
+                        print("\n▌ 环视被按键打断 —— 已停（该键已照常处理）", flush=True)
+                    else:
+                        print("\n▌ 环视巡逻：转了一圈（%d 档）没发现像窗户的候选 —— "
+                              "可 WASD 手动挪一下再按 U，或按 I 单帧检测" % n_steps, flush=True)
+
+            threading.Thread(target=_sweep_worker, daemon=True, name="u-sweep").start()
             continue
+
         # ---- O：自动接近 ----
         if k == "o":
             # ★ 2026-12-14: #28 巡逻模式用 "no" 回复（继续巡逻）—— "no" 的 o 必须透传给飞机。
@@ -763,12 +795,43 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         continue
                     st["frame"] = img
                     # ★ 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标
-                    try:
-                        r = yf.detect(img, conf=0.05, merge=merge, merge_gap=a.merge_gap, timeout=8.0)
-                    except Exception as e:
-                        # 2026-12-17: O 自动接近里 detect 超时/断开要退出循环回主循环（不再崩、按键恢复）
-                        reason = "YOLO 检测失败: %s: %s" % (type(e).__name__, e)
+                    # 2026-12-24: detect 放小线程里等，期间每 20 ms 读一次键 → 任何时候按 L 都能立刻转发
+                    #   （以前 yf.detect 同步调用，超时最长 8 s，这 8 s 里 L 读不到）。
+                    #   detect 线程没结束时 st["det_busy"]=True → 主循环的 I/B 不会并发用同一个 YOLO socket。
+                    _ores = {}
+                    st["det_busy"] = True
+
+                    def _o_detect():
+                        try:
+                            _ores["r"] = yf.detect(img, conf=0.05, merge=merge,
+                                                   merge_gap=a.merge_gap, timeout=8.0)
+                        except Exception as _e:
+                            _ores["err"] = _e
+                        finally:
+                            st["det_busy"] = False
+
+                    _oth = threading.Thread(target=_o_detect, daemon=True, name="o-detect")
+                    _oth.start()
+                    _okk = None
+                    while _oth.is_alive():
+                        _oth.join(0.02)
+                        _okk = keys.get()
+                        if _okk:
+                            break
+                    if _okk:
+                        if _okk == "\x1b":
+                            st["quit"] = True
+                            reason = "Esc 退出"
+                        else:
+                            reason = "按键 %r 中断" % _okk
+                            if _okk != "?" and live:
+                                flight.send(_okk)
                         break
+                    if "err" in _ores:
+                        reason = "YOLO 检测失败: %s: %s" % (
+                            type(_ores["err"]).__name__, _ores["err"])
+                        break
+                    r = _ores["r"]
                     high = [b for b in r["boxes"] if b[4] >= a.yolo_conf]
                     low = [b for b in r["boxes"] if 0.05 <= b[4] < a.yolo_conf]
                     ok, tsrc = tr.update(high, low)
@@ -794,6 +857,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 time.sleep(DEADMAN)
                                 if _st == "key":
                                     print("▌   ★ 盲走被 %r 打断（已停）" % _kk, flush=True)
+                                    # 2026-12-24: 以前这里把打断的键吞掉了（按 L 没转发 → 不降落）
+                                    if _kk == "\x1b":
+                                        st["quit"] = True
+                                    elif _kk and _kk != "?":
+                                        flight.send(_kk)
                             reason += "；已按最后估距盲走 %.1f m" % need
                         break
                     if ok and wpx >= stop_px:
