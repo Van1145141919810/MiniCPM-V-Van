@@ -9,7 +9,8 @@
         1-9    候选有效期内选候选（窗口外 / 已交接时透传）
         B      合并开关
         O      自动接近（手动段；已交接或不在手动段时透传 —— 巡逻的 no 用）
-        U      前进 4 m（手动段）
+        U      环视巡逻（手动段，真飞）：原地 45° 一档转一圈，连拍 2 帧 YOLO，
+               找到“像窗户”的候选就停并出编号（2026-12-24 起；原来的「前进 4 m」已取消）
         N / [  离线换帧（仅离线演练；--live 时透传）；P 已空出给飞机/文豪
         Esc    退出控制台（不发给飞机）
         T      转发 t + 清候选 + 置 handoff（之后数字键透传给飞机）
@@ -25,7 +26,7 @@
     python scripts\\fly_console.py --live --allow-move   # 真的动（默认不允许，必须显式开）
 
 安全
-  · 默认 dry-run：U/O 只打印、不注入
+  · 默认 dry-run：O 只打印、U 不执行（环视只在 --live --allow-move 注入）
   · 只在 stage=manual（手动段）才允许注入 U/O；其它阶段（auto / commit / patrol）不执行
   · 任何异常 → 停发 + 打印，绝不吞掉后继续发
 """
@@ -70,7 +71,7 @@ HZ = 20                    # 注入频率
 
 # 一步的动作量限幅
 MAX_FWD_M = 4.0
-FWD_STEP_M = 4.0            # 2026-11-26：U 的固定前进步长（米）。不随视觉距离变化。
+FWD_STEP_M = 4.0            # 旧 --legacy 控制台的“前进 4 m”（默认 YOLO 路径的 U 已改为环视，不用它）
 MAX_DZ_M = 2.0
 MAX_YAW_DEG = 25.0
 
@@ -80,6 +81,12 @@ MAX_YAW_DEG = 25.0
 #   14 m 对应：f(1566.1) × 1.5 m ÷ 14 m ≈ 168 px。可用 --stop-m 现场调。
 STOP_WIN_PX = 168          # 兜底值；运行时按 --stop-m 重算
 MAX_APPROACH_S = 20.0      # 自动接近最长 20 s（1.6 m/s ≈ 32 m 上限）
+
+# ── 环视巡逻（U）── 2026-12-24：U 改成“原地转一圈找窗”（原来的前进 4 m 取消）
+SWEEP_STEP_DEG = 45.0      # 每档右转角度（水平 FOV 62.6°，45° 一档有重叠）
+SWEEP_SETTLE_S = 0.5       # 转完一档后的停稳等待（s）
+SWEEP_MIN_SCORE = 0.50     # “像窗户”的最低 YOLO score
+SWEEP_MIN_W_PX = 24        # “像窗户”的最小单窗宽（px，≈100 m 处的窗宽）
 
 
 
@@ -370,7 +377,8 @@ def grab_frame(live, offline_frames, idx):
 
 
 # ══════════════════════════════════════════════════════════════════
-# 新交互（YOLO）：I 检测 → 1-9 选 → B 合并 → O 自动接近 → U 4m 步进
+# 新交互（YOLO）：I 单帧检测 → 1-9 选 → B 合并 → O 自动接近 → T 交接
+#   U = 环视巡逻（原地 45° 一档转一圈找窗，2026-12-24）；原来的“前进 4m”取消
 #   其余键**全部原样透传**给远端（WASD/RF/QE/空格/T/G/M/L/X/Y/回车…）
 # ══════════════════════════════════════════════════════════════════
 def _yolo_offline_frames(video, start=0.45, step=1):
@@ -476,7 +484,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
           % ("连飞机" if live else "桌面演练", _inj))
     print("  I = 检测出候选    1-9 = 选候选    B = 合并开关    O = 自动接近")
-    print("  U = 前进 4 m（原来的）    N/[ = 离线换帧    Esc = 退出")
+    print("  U = 环视巡逻（原地 45° 一档转一圈，找到像窗户的候选就停并出编号）")
+    print("  N/[ = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / V / 回车")
     if live and not moving:
         print("  ⚠ dry-run：飞机任务没在跑 → 按 T/G/L/X/M/V 只本地打印/回显，看不到飞机提示（要提示请 4→2 真动）")
@@ -571,7 +580,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 tr = st["tracker"]
                 print("\n▌ 锁定 #%d  score %.2f  单窗宽 %.0f px  估距 %.1f m"
                       % (no, c.score, tr.window_width_px(), tr.dist_m()), flush=True)
-                print("▌   → 现在按 U（前进 4 m）或 O（自动接近）；到 %.0f m 左右按 T 交红点"
+                print("▌   → 现在按 O（自动接近）或 WASD 自己靠近；到 %.0f m 左右按 T 交接"
                       % stop_m, flush=True)
                 push_advice(text="锁定 #%d" % no)
                 continue
@@ -589,29 +598,105 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if st["frame"] is not None:
                 _bg_detect(st["frame"], "合并重检")
             continue
-        # ---- U：前进 4 米（沿用原逻辑；有锁定目标时用跟踪框给建议）----
+        # ---- U：环视巡逻（2026-12-24 按用户要求：取消原来的“前进 4 m”）--------
+        #   手动段原地 45° 一档扫一圈：每档转完停稳 → 连拍 2 帧 YOLO → 有“像窗户”的候选就停，
+        #   把这一档的候选编号打印出来（接原来的 数字选 → O 自动接近 → T 交接）。
+        #   第 0 档先看当前视野（不转）。任何键中断。I 仍然是单帧检测。
         if k == "u":
-            # 只在"真的要动"时才要求处于手动段；dry-run 下照常打印计划给操作员看
             if live and moving and not flight.manual_ok:
-                print("\n▌ 现在不是手动段（阶段=%s），不执行" % flight.stage, flush=True)
+                print("\n▌ 现在不是手动段（阶段=%s），不执行环视" % flight.stage, flush=True)
                 continue
-            t_fwd = FWD_STEP_M / TELEOP_XY_SPEED
-            print("\n▌ 计划：前进 %.1f m（注入 W %.2f s + 死区 %.1f s）"
-                  % (FWD_STEP_M, t_fwd, DEADMAN), flush=True)
-            tr = st["tracker"]
-            if tr is not None:
-                print("▌   当前单窗宽 %.0f px（估距 %.1f m，仅参考）"
-                      % (tr.window_width_px(), tr.dist_m()), flush=True)
-            if not moving:
-                print("▌   → dry-run：没有真的发按键", flush=True)
+            if not (live and moving):
+                print("\n▌ 环视巡逻需要真飞（--live --allow-move）；当前是%s，不注入"
+                      "（单帧检测按 I）" % ("dry-run" if live else "离线演练"), flush=True)
                 continue
-            stt, kk = flight.burst("w", t_fwd, keypoll=keys.get)
-            if stt == "key":
-                print("▌   ★ 注入被 %r 打断（已停）" % kk, flush=True)
-                if kk == "\x1b":
+            if st.get("det_busy"):
+                print("\n▌ 后台检测还在跑 —— 等「看图」结果出来再按 U（按键照常转发）",
+                      flush=True)
+                continue
+            turn_s = math.radians(SWEEP_STEP_DEG) / TELEOP_YAW_RATE
+            n_steps = int(round(360.0 / SWEEP_STEP_DEG))
+            print("\n▌ 环视巡逻开始：原地右转，每档 %.0f°（%.1f s）、停稳 %.1f s 连拍 2 帧；"
+                  "最多 %d 档（≈%.0f s）"
+                  % (SWEEP_STEP_DEG, turn_s, SWEEP_SETTLE_S, n_steps,
+                     turn_s * (n_steps - 1) + SWEEP_SETTLE_S * n_steps), flush=True)
+            print("▌   判据：候选 score≥%.2f 且单窗宽≥%d px，连拍 2 帧都命中就停；任何键即停"
+                  % (SWEEP_MIN_SCORE, SWEEP_MIN_W_PX), flush=True)
+            sweep_hit = None
+            sweep_cl = None
+            aborted = None
+            for si in range(n_steps):
+                if si > 0:                       # 第 0 档先看当前视野，不转
+                    stt, kk = flight.burst("e", turn_s, keypoll=keys.get)   # e = 右转
+                    if stt == "key":
+                        aborted = kk
+                        break
+                t_wait = time.time() + SWEEP_SETTLE_S
+                while time.time() < t_wait:      # 停稳：等机身停住 / 画面清楚；期间按键也能停
+                    kk = keys.get()
+                    if kk:
+                        aborted = kk
+                        break
+                    time.sleep(0.02)
+                if aborted is not None:
+                    break
+                hits = []
+                last_cl = None
+                for j in range(2):               # 连拍 2 帧
+                    try:
+                        img, tag = grab()
+                    except Exception as e:
+                        print("\n▌ 环视：取图失败 %s: %s" % (type(e).__name__, e), flush=True)
+                        img = None
+                    if img is None:
+                        hits.append(False)
+                    else:
+                        st["frame"] = img
+                        try:
+                            r = yf.detect(img, conf=a.yolo_conf, merge=merge,
+                                          merge_gap=a.merge_gap)
+                        except Exception as e:
+                            print("\n▌ 环视：YOLO 检测失败 %s: %s —— 这一档不算命中"
+                                  % (type(e).__name__, e), flush=True)
+                            hits.append(False)
+                        else:
+                            cl = CandidateList(r, merge=merge, topk=9)
+                            last_cl = cl
+                            good = [c for c in cl.cands if c.score >= SWEEP_MIN_SCORE
+                                    and c.window_width_px() >= SWEEP_MIN_W_PX]
+                            hits.append(bool(good))
+                    if j == 0:                   # 两帧之间稍等（也让按键有机会中断）
+                        kk = keys.get()
+                        if kk:
+                            aborted = kk
+                            break
+                        time.sleep(0.15)
+                if aborted is not None:
+                    break
+                if len(hits) == 2 and hits[0] and hits[1]:
+                    sweep_hit = si
+                    sweep_cl = last_cl
+                    break
+                print("▌   环视：第 %d/%d 档（已转 %.0f°）没看到像窗户的"
+                      % (si + 1, n_steps, si * SWEEP_STEP_DEG), flush=True)
+            if aborted is not None:
+                print("\n▌ ★ 环视被 %r 打断 —— 已停" % aborted, flush=True)
+                if aborted == "\x1b":
                     st["quit"] = True
-                elif kk and kk != "?":
-                    flight.send(kk)
+                elif aborted and aborted != "?":
+                    flight.send(aborted)
+                continue
+            if sweep_hit is None:
+                print("\n▌ 环视巡逻：转了一圈（%d 档）没发现像窗户的候选 —— "
+                      "可 WASD 手动挪一下再按 U，或按 I 单帧检测" % n_steps, flush=True)
+                continue
+            st["cands"] = sweep_cl
+            st["sel"], st["tracker"], st["t_sel"] = None, None, 0.0
+            st["handoff"] = False                # 回到“我们自己选候选”阶段（数字可选）
+            show_cands(sweep_cl, "环视候选（第 %d/%d 档）" % (sweep_hit + 1, n_steps))
+            push_advice(text="环视：%d 个候选" % len(sweep_cl.cands))
+            print("▌   → 按数字选候选 → O 自动接近 → 到 %.0f m 左右按 T 交接" % stop_m,
+                  flush=True)
             continue
         # ---- O：自动接近 ----
         if k == "o":

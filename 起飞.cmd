@@ -216,7 +216,7 @@ echo.
 echo    飞完记得回本菜单按 5 收尾，否则飞机上的进程一直挂着。
 echo  ============================================================
 echo    注入模式：
-  echo      1 = dry-run：完全不动飞机 —— 不跑 fly.sh、不 arm、不起飞；U/O 只打印   ^<-- 先试这个
+  echo      1 = dry-run：完全不动飞机 —— 不跑 fly.sh、不 arm、不起飞；O 只打印（U 环视要真动） ^<-- 先试这个
   echo      2 = 真动：跑 fly.sh（arm + 起飞）+ 真的注入按键（要再输 MOVE 确认）
   echo          （档案勾了「启用巡逻」→ 网页生成的 fly.sh 自动带 --patrol-live：巡逻+红点追踪一体）
 echo  ============================================================
@@ -225,7 +225,7 @@ set "DM="
 set /p DM=  选 1 / 2（直接回车 = 1）: 
 if not defined DM set "DM=1"
 if "%DM%"=="2" goto fly_move
-start "飞行 - I 看 / U 走 / T 交接 / G 冲刺" cmd /k "%PY%" scripts\fly_console.py --live
+start "飞行 - I 检 / U 环视 / O 接近 / T 交接" cmd /k "%PY%" scripts\fly_console.py --live
 echo.
 echo    新窗口已弹出。这个菜单窗口留着别关，方便飞完收尾。
 echo.
@@ -233,12 +233,12 @@ pause & goto menu
 
 :fly_move
 echo.
-echo  *** 真动模式：U 会真的注入按键 ***
+echo  *** 真动模式：U 环视会真的原地转（每档 45°，找窗）；O 自动接近也会真的动 ***
 echo  确认：螺旋桨状态 / 场地清空 / 随时能按 L 降落、X 停桨
 set "OK="
 set /p OK=  输入 MOVE 回车确认（其它 = 取消）: 
 if /i not "%OK%"=="MOVE" (echo    已取消 & timeout /t 3 /nobreak >nul & goto menu)
-start "飞行 - I 看 / U 走（真动）/ T 交接 / G 冲刺" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
+start "飞行 - I 检 / U 环视（真动）/ O 接近 / T 交接" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
 echo.
 echo    新窗口已弹出（真动模式）。这个菜单窗口留着别关。
 echo.
@@ -283,7 +283,7 @@ echo  流程演练：在飞机上用仿真跑一遍（不接真实飞机，约 45 秒）
 echo.
 echo    1 = dock_reddot（停靠：识别 → 靠近 → 停住）
 echo    2 = dash_reddot（冲刺：识别 → 摆位 → 冲过去）
-echo    3 = 桌面演练（不连飞机，拿录像帧试 I / U，Esc 退出）
+echo    3 = 桌面演练（不连飞机，拿录像帧试 I / 数字，Esc 退出；U 环视要真飞）
 echo.
 set "S="
 set /p S=  选 1 / 2 / 3（直接回车 = 1）: 
@@ -299,7 +299,7 @@ pause & goto menu
 
 :rehearse_off
 echo.
-echo  桌面演练：按 I 出建议、按 U 只打印、N 换帧、Esc 退出
+echo  桌面演练：按 I 出候选、按数字选、N 换帧、Esc 退出（U 环视只在真飞）
 echo.
 "%PY%" scripts\fly_console.py
 echo.
