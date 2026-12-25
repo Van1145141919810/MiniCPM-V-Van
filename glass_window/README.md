@@ -40,3 +40,13 @@
 - 未测连续帧的 `track_id` 稳定 / 有效更新率 / 最长连续成功时长（静态 90 对是独立帧）
 - P95 角点误差 6.51 px 未达 2 px 目标（`corner` 斜视 5–8 px 是系统性内缩；grid 也 5–8 px）；corner 覆盖 90.8% 最低
 - 少量 merged 四边形（6/583）需后续用拆分/拒绝
+
+## 2026-12-25 晚追加（连续自测 ① + 端到端 ②）
+- **`start(context)` 现在会加载模型并预热**（宿主 StageWorker startup 限时 15 s、单帧 observe 限时 2 s；
+  以前模型在第一次 observe 才加载 ~10.7 s → 第一帧被判 `HOLD timeout`；预热后第一帧即达标）
+- **① 连续帧自测**（`eval/wlab/glass_sequence_test.py`；6 张静态图 × 10 档中心缩放 1.0→0.55，共 60 帧）：
+  - `observe` 中位 62.1 ms / P95 94.9 ms / max 112.6 ms（首帧冷启动 10.7 s）
+  - 连续同目标关联 200 次（poly IoU≥0.4），其中 track_id 变号 **2 次**；空帧 1/60
+- **② 端到端 run_session**（Windows venv_yolo，UV_branch_win，`--dry-run --localize-only --manifest clip_balcony.json --window-stage inspection.py`）：
+  - 第一次：`HOLD timeout`（插件首帧 10.7 s > 2 s）→ 改 start 预热后 → **PATROL → SELECT（7 个候选）→ 选 idx 0 → VERIFY**
+  - 下一帧：**HOLD `ambiguous_or_missing`** —— 跨帧候选不一致（下一帧出现「合并 3 格」的大四边形 W003 等）→ 待改：输出别含合并框 / 候选跨帧要更稳

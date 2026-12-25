@@ -78,10 +78,22 @@ def _load_model():
 
 
 def start(context):
-    """每次尝试开始：清跟踪状态（模型保留，load 一次）。"""
+    """每次尝试开始：清跟踪状态；**在 start 里把模型加载+预热做完**。
+
+    2026-12-25：宿主 StageWorker 的 startup 限时 15 s、单帧 observe 限时 2 s（非 --auto-demo）。
+    模型的冷启动（import ultralytics + 加载权重 + 第一帧预热）约 10 s → 必须放在 start() 里，
+    否则第一帧 observe 会超 2 s 被宿主判 `HOLD timeout`（实测）。
+    """
     with _lock:
         _reset_tracks()
         _state["context"] = dict(context or {})
+        model = _load_model()
+        try:
+            dummy = np.zeros((540, 960, 3), dtype=np.uint8)
+            model.predict(dummy, imgsz=IMGSZ, conf=CONF, verbose=False)
+        except Exception:
+            # 预热失败不影响后续：observe 会再报错（宿主会记 provider_error）
+            pass
 
 
 def cancel():
