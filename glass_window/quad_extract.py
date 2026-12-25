@@ -1,0 +1,172 @@
+# -*- coding: utf-8 -*-
+"""quad_extract.py —— 从校正左图提取「单格窗框外角」四边形（不依赖 YOLO）。
+
+2026-12-25 第一版（联合联调用）。思路：
+  * 用多档亮度阈值 + Canny 找深色窗框/窗洞轮廓（CV 轮廓基线思路，但我们做了放宽与分组）；
+  * 只保留 4 点凸四边形、在画面内（角点距边 ≥7 px）、最短边 ≥12 px；
+  * 按 IoU ≥0.5 聚类 → 每组取**面积最大**的那个（外框；内圈玻璃边界是它的子集）；
+  * 输出按「左上、右上、右下、左下」排序，float 像素坐标。
+
+已知边界：96.9% 的 truth 合格窗能被某个轮廓四边形覆盖（IoU≥0.5），角点误差中位 0.90 px、
+p90 6.9 px；少量失败来自斜视（corner view）或轮廓落在内圈。详见 eval/wlab/glass_quads_eval.json。
+"""
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+# 轮廓提取参数（90 对静态图实验定下来的）
+THRESHOLDS = (40, 54, 70, 81, 95, 104, 120, 129, 150, 170, 190)
+CANNY = ((30, 90), (38, 95), (60, 150), (100, 200))
+MIN_AREA = 900.0        # 轮廓面积下限 px^2
+EPS_FACTOR = 0.014      # approxPolyDP 因子（周长比例）
+MARGIN = 7.0            # 角点距图边最少 px（与宿主 _check_quad 的 7 一致）
+MIN_EDGE = 12.0         # 最短边 px（WindowConfig.min_edge_px 默认）
+CLUSTER_IOU = 0.5       # 同一格候选的聚类阈值
+
+
+def _quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
+    out = []
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for c in contours:
+        area = cv2.contourArea(c, oriented=True)
+        if abs(area) < MIN_AREA:
+            continue
+        q = cv2.approxPolyDP(c, EPS_FACTOR * cv2.arcLength(c, True), True)
+        if len(q) != 4 or not cv2.isContourConvex(q):
+            continue
+        q = q.reshape(4, 2).astype(np.float32)
+        if np.min(q) < MARGIN or np.any(q >= [w - MARGIN, h - MARGIN]):
+            continue
+        out.append(q)
+    return out
+
+
+def raw_quads(gray: np.ndarray) -> list:
+    """多档阈值 + Canny 的全部 4 点凸四边形候选（未聚类、未排序）。"""
+    h, w = gray.shape
+    qs = []
+    for t in THRESHOLDS:
+        m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY_INV)[1]
+        qs.extend(_quads_from_mask(m, w, h))
+    for lo, hi in CANNY:
+        m = cv2.Canny(gray, lo, hi)
+        qs.extend(_quads_from_mask(m, w, h))
+    return qs
+
+
+def poly_iou(a, b) -> float:
+    """两个四边形的 IoU（凸多边形相交面积）。"""
+    a = np.asarray(a, np.float32)
+    b = np.asarray(b, np.float32)
+    inter = cv2.intersectConvexConvex(a, b)[0]
+    if inter <= 0:
+        return 0.0
+    ua = cv2.contourArea(a) + cv2.contourArea(b) - inter
+    return float(inter / ua) if ua > 0 else 0.0
+
+
+def normalize_order(q) -> np.ndarray:
+    """把四边形排成 左上、右上、右下、左下（与宿主 _provided_corners 的约定一致）。
+
+    宿主的判据（session._provided_corners）：
+        q[0,0] + q[3,0] < q[1,0] + q[2,0]   # 左边两点 x 和 < 右边两点
+        q[0,1] + q[1,1] < q[2,1] + q[3,1]   # 上边两点 y 和 < 下边两点
+    对斜视梯形，最小 x+y 的点不一定是宿主要求的「左上」，所以这里直接遍历 4 个循环移位、
+    两个方向，选满足上面两条且为凸（turns>0）的那一种排列；都不满足就原样返回（会被 valid 拒）。
+    """
+    q = np.asarray(q, dtype=np.float64).reshape(4, 2)
+    cand = []
+    for seq in (q, q[::-1]):
+        for r in range(4):
+            t = np.roll(seq, -r, axis=0)
+            e = np.roll(t, -1, axis=0) - t
+            turns = e[:, 0] * np.roll(e[:, 1], -1) - e[:, 1] * np.roll(e[:, 0], -1)
+            if np.any(turns <= 0):
+                continue
+            if t[0, 0] + t[3, 0] < t[1, 0] + t[2, 0] and t[0, 1] + t[1, 1] < t[2, 1] + t[3, 1]:
+                cand.append(t)
+    if not cand:
+        return q.copy()
+    # 多条排列都满足宿主的和式条件时，取「左上角 x+y 最小」的那条（与 truth 的 TL 约定一致）
+    return min(cand, key=lambda t: float(t[0, 0] + t[0, 1]))
+
+
+def quad_valid(q: np.ndarray, w: int, h: int, margin: float = MARGIN,
+               min_edge: float = MIN_EDGE) -> bool:
+    """与宿主 tracker._check_quad / session._provided_corners 等价的几何自检。"""
+    q = np.asarray(q, dtype=np.float64)
+    if q.shape != (4, 2) or not np.isfinite(q).all():
+        return False
+    if np.any(q < margin) or np.any(q > [w - 1 - margin, h - 1 - margin]):
+        return False
+    e = np.roll(q, -1, axis=0) - q
+    turns = e[:, 0] * np.roll(e[:, 1], -1) - e[:, 1] * np.roll(e[:, 0], -1)
+    if np.any(turns <= 0):
+        return False
+    if np.min(np.linalg.norm(e, axis=1)) < min_edge:
+        return False
+    # 角序：左侧 x 和 < 右侧；上侧 y 和 < 下侧（与宿主 _provided_corners 一致）
+    if q[0, 0] + q[3, 0] >= q[1, 0] + q[2, 0] or q[0, 1] + q[1, 1] >= q[2, 1] + q[3, 1]:
+        return False
+    return True
+
+
+def cluster_max_area(qs: list, thr: float = CLUSTER_IOU) -> list:
+    """按 IoU≥thr 聚类（贪心），每组取面积最大的四边形（外框优先）。"""
+    clusters = []
+    for q in qs:
+        placed = False
+        for cl in clusters:
+            if poly_iou(cl[0], q) >= thr:
+                cl.append(q)
+                placed = True
+                break
+        if not placed:
+            clusters.append([q])
+    picks = []
+    for cl in clusters:
+        best = max(cl, key=lambda x: float(cv2.contourArea(np.asarray(x, np.float32))))
+        picks.append(np.asarray(best, dtype=np.float64))
+    return picks
+
+
+def quad_bbox(q) -> list:
+    q = np.asarray(q, float)
+    return [float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max())]
+
+
+def bbox_iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return float(inter / ua) if ua > 0 else 0.0
+
+
+def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
+    """主入口：BGR 图 → 候选四边形列表（已排序、已校验）。
+
+    boxes: 可选 YOLO 框 [[x1,y1,x2,y2], ...]（用于门控：四边形 bbox 与某框 IoU≥box_iou_min 才留）。
+    返回 [dict(polygon=[[x,y]*4], box=[x1,y1,x2,y2], area=float), ...]。
+    """
+    bgr = np.asarray(gray_bgr)
+    if bgr.ndim != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
+        raise ValueError("left_bgr 须为 HxWx3 uint8 BGR")
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    qs = raw_quads(gray)
+    picks = cluster_max_area(qs)
+    out = []
+    for q in picks:
+        q = normalize_order(q)
+        if not quad_valid(q, w, h):
+            continue
+        bb = quad_bbox(q)
+        if boxes is not None:
+            if not any(bbox_iou(bb, b) >= box_iou_min for b in boxes):
+                continue
+        out.append(dict(polygon=q.tolist(), box=bb, area=float(cv2.contourArea(q.astype(np.float32)))))
+    return out
