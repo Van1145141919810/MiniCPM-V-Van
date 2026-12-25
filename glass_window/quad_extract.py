@@ -198,4 +198,25 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) ->
             if not any(bbox_iou(bb, b) >= box_iou_min for b in boxes):
                 continue
         out.append(dict(polygon=q.tolist(), box=bb, area=float(cv2.contourArea(q.astype(np.float32)))))
+
+    # 2026-12-25（端到端发现）：剔除「合并多格」的大四边形 —— 一个框里含 ≥2 个更小的候选
+    #   否则宿主 session._reidentify 会看到「附近有多个候选」→ HOLD ambiguous_or_missing
+    #   （实测 cloud-50 的 W004 盖住 3 格，与选中的 W003 框 IoU 0.32≥0.25 → 不唯一）。
+    if len(out) >= 2:
+        ctr = [((o["box"][0] + o["box"][2]) * 0.5, (o["box"][1] + o["box"][3]) * 0.5) for o in out]
+        keep = []
+        for i, o in enumerate(out):
+            inside = 0
+            inside_area = 0.0
+            for j, p in enumerate(out):
+                if i == j or p["area"] >= 0.8 * o["area"]:
+                    continue
+                if cv2.pointPolygonTest(np.asarray(o["polygon"], np.float32),
+                                        (float(ctr[j][0]), float(ctr[j][1])), False) >= 0:
+                    inside += 1
+                    inside_area += p["area"]
+            # 合并框：里面 ≥2 个更小的候选，且它们面积和 ≥ 外框面积的一半（是真的铺满多格）
+            if inside < 2 or inside_area < 0.5 * o["area"]:
+                keep.append(o)
+        out = keep
     return out

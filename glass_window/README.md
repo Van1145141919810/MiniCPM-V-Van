@@ -50,3 +50,10 @@
 - **② 端到端 run_session**（Windows venv_yolo，UV_branch_win，`--dry-run --localize-only --manifest clip_balcony.json --window-stage inspection.py`）：
   - 第一次：`HOLD timeout`（插件首帧 10.7 s > 2 s）→ 改 start 预热后 → **PATROL → SELECT（7 个候选）→ 选 idx 0 → VERIFY**
   - 下一帧：**HOLD `ambiguous_or_missing`** —— 跨帧候选不一致（下一帧出现「合并 3 格」的大四边形 W003 等）→ 待改：输出别含合并框 / 候选跨帧要更稳
+
+## 2026-12-25 晚 ②续：去掉合并框 → 端到端 `HOLD ambiguous_or_missing` 修好
+- 根因：`cloud-50` 帧输出里有一个**合并 3 格**的大四边形（W004；与选中的 W003 box IoU 0.32≥0.25）→ 宿主 `_reidentify` 的 nearby 不唯一。
+- 修法（`quad_extract.extract_quads`）：一个候选框里若含 **≥2 个更小的候选**、且它们面积和 ≥ 外框面积的 1/2 → 判为合并框，剔除。
+- 结果（90 对静态）：覆盖 **405/420 = 96.4%**（corner 108/120；比之前少 1 个）· 角点中位 **0.61** / mean 1.94 / p90 5.95 / **p95 6.51** / max 8.20 · **合并框 0 / 561**（原 6/583）
+- 端到端 `run_session --localize-only`：**PATROL → SELECT（7 候选）→ 选 idx 0 → VERIFY → LOCATING**（collecting → low_parallax）——**无 HOLD** ✅
+  （15 帧 balcony 同一机位 → 无视差 → 停在 LOCATING 属正常；要有视差的多视角 clip 才能到 POSITIONED）
