@@ -17,12 +17,13 @@ import numpy as np
 
 # 轮廓提取参数（90 对静态图实验定下来的）
 THRESHOLDS = (40, 54, 70, 81, 95, 104, 120, 129, 150, 170, 190)
-CANNY = ((30, 90), (38, 95), (60, 150), (100, 200))
+CANNY = ((15, 45), (25, 75), (30, 90), (38, 95), (60, 150), (100, 200))
 MIN_AREA = 900.0        # 轮廓面积下限 px^2
 EPS_FACTOR = 0.014      # approxPolyDP 因子（周长比例）
 MARGIN = 7.0            # 角点距图边最少 px（与宿主 _check_quad 的 7 一致）
 MIN_EDGE = 12.0         # 最短边 px（WindowConfig.min_edge_px 默认）
 CLUSTER_IOU = 0.5       # 同一格候选的聚类阈值
+EXPAND_PX = 0.5         # 轮廓落在抗锯齿边内沿 → 沿中心径向外扩 0.5 px（2026-12-25 实验）
 
 
 def _quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
@@ -42,17 +43,22 @@ def _quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
     return out
 
 
-def raw_quads(gray: np.ndarray) -> list:
-    """多档阈值 + Canny 的全部 4 点凸四边形候选（未聚类、未排序）。"""
+def raw_quads_tagged(gray: np.ndarray) -> list:
+    """多档阈值 + Canny 的全部 4 点凸四边形候选 → [(quad, is_threshold), ...]。"""
     h, w = gray.shape
     qs = []
     for t in THRESHOLDS:
         m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY_INV)[1]
-        qs.extend(_quads_from_mask(m, w, h))
+        qs.extend((q, True) for q in _quads_from_mask(m, w, h))
     for lo, hi in CANNY:
         m = cv2.Canny(gray, lo, hi)
-        qs.extend(_quads_from_mask(m, w, h))
+        qs.extend((q, False) for q in _quads_from_mask(m, w, h))
     return qs
+
+
+def raw_quads(gray: np.ndarray) -> list:
+    """多档阈值 + Canny 的全部 4 点凸四边形候选（未聚类、未排序；不含来源标签）。"""
+    return [q for q, _ in raw_quads_tagged(gray)]
 
 
 def poly_iou(a, b) -> float:
@@ -113,22 +119,40 @@ def quad_valid(q: np.ndarray, w: int, h: int, margin: float = MARGIN,
 
 
 def cluster_max_area(qs: list, thr: float = CLUSTER_IOU) -> list:
-    """按 IoU≥thr 聚类（贪心），每组取面积最大的四边形（外框优先）。"""
+    """按 IoU≥thr 聚类（贪心），每组取面积最大的四边形（无来源标签的简化版）。"""
+    return cluster_pick([(q, True) for q in qs], thr)
+
+
+def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU) -> list:
+    """按 IoU≥thr 聚类（贪心）；每组**优先阈值轮廓**（is_threshold=True）里取面积最大，
+    没有阈值成员时才用 Canny 成员（Canny 只补阈值看不到的窗）。"""
     clusters = []
-    for q in qs:
+    for q, k in qs_tagged:
         placed = False
         for cl in clusters:
-            if poly_iou(cl[0], q) >= thr:
-                cl.append(q)
+            if poly_iou(cl[0][0], q) >= thr:
+                cl.append((q, k))
                 placed = True
                 break
         if not placed:
-            clusters.append([q])
+            clusters.append([(q, k)])
     picks = []
     for cl in clusters:
-        best = max(cl, key=lambda x: float(cv2.contourArea(np.asarray(x, np.float32))))
-        picks.append(np.asarray(best, dtype=np.float64))
+        tk = [q for q, k in cl if k]
+        cand = tk if tk else [q for q, k in cl]
+        picks.append(max(cand, key=lambda x: float(cv2.contourArea(np.asarray(x, np.float32)))))
     return picks
+
+
+def expand_radial(q, d: float = EXPAND_PX) -> np.ndarray:
+    """沿「从质心向外」方向整体外扩 d px（阈值轮廓在抗锯齿外沿的内侧 → 小外扩让角点回中）。"""
+    q = np.asarray(q, float)
+    if abs(d) < 1e-9:
+        return q
+    c = q.mean(axis=0)
+    v = q - c
+    r = np.sqrt(np.mean(v[:, 0] ** 2 + v[:, 1] ** 2))
+    return c + v * (1.0 + d / max(r, 1e-6))
 
 
 def quad_bbox(q) -> list:
@@ -157,11 +181,16 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) ->
         raise ValueError("left_bgr 须为 HxWx3 uint8 BGR")
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    qs = raw_quads(gray)
-    picks = cluster_max_area(qs)
+    tagged = raw_quads_tagged(gray)
+    nl = []
+    for q, k in tagged:
+        qq = normalize_order(q)
+        if quad_valid(qq, w, h):
+            nl.append((qq, k))
+    picks = cluster_pick(nl)
     out = []
     for q in picks:
-        q = normalize_order(q)
+        q = expand_radial(q, EXPAND_PX)
         if not quad_valid(q, w, h):
             continue
         bb = quad_bbox(q)
