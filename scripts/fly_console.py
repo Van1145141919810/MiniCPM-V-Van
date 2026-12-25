@@ -8,7 +8,8 @@
         I      8091 取图 → YOLO(8098) 检测窗户候选
         1-9    候选有效期内选候选（窗口外 / 已交接时透传）
         B      合并开关
-        O      自动接近（手动段；已交接或不在手动段时透传 —— 巡逻的 no 用）
+        O      自动接近到观察位（手动段；默认 5.5 m ≈ 单窗宽 427 px；到点提示按 T 交接；
+               联调时由文豪的宿主调度 → 停用并行的 U/O；已交接或不在手动段时透传 —— 巡逻的 no 用）
         U      环视巡逻（手动段，真飞）：原地 45° 一档转一圈，连拍 2 帧 YOLO，
                找到“像窗户”的候选就停并出编号（2026-12-24 起；原来的「前进 4 m」已取消）
         N / [  离线换帧（仅离线演练；--live 时透传）；P 已空出给飞机/文豪
@@ -76,10 +77,12 @@ MAX_DZ_M = 2.0
 MAX_YAW_DEG = 25.0
 
 # ── YOLO_LOOP_V1 ── 新交互的阈值
-#   交接判据：**单窗宽像素**（不依赖测距）。默认 ≈14 m —— 因为文豪的红点
-#   单帧判定最远只到 14 m（vb09/config.py: DOT_D_MAX=14.0），到 20 m 他接不住。
-#   14 m 对应：f(1566.1) × 1.5 m ÷ 14 m ≈ 168 px。可用 --stop-m 现场调。
-STOP_WIN_PX = 168          # 兜底值；运行时按 --stop-m 重算
+#   交接观察位：**单窗宽像素**（不依赖测距）。2026-12-25 按文豪 #46 新流程：
+#   手动交接区间 4.5–6.5 m（先 ~5.5 m 观察位验证）、停靠目标 4 m；到观察位按 T 交接，
+#   之后他用同帧右目+位姿复核；窗宽估算只用于手动调试“到观察位就停”，
+#   不代替双目有效命中、不触发自动前飞。联调时由他的宿主调度 → 停用并行的 U/O。
+#   5.5 m 对应：f(1566.1) × 1.5 m ÷ 5.5 m ≈ 427 px。可用 --stop-m 现场调。
+STOP_WIN_PX = 427          # 兜底值；运行时按 --stop-m 重算
 MAX_APPROACH_S = 20.0      # 自动接近最长 20 s（1.6 m/s ≈ 32 m 上限）
 
 # ── 环视巡逻（U）── 2026-12-24：U 改成“原地转一圈找窗”（原来的前进 4 m 取消）
@@ -404,8 +407,8 @@ def _yolo_offline_frames(video, start=0.45, step=1):
 
 def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offline_fps=10.0):
     merge = not bool(getattr(a, "no_merge", False))
-    # 交接距离（米）→ 单窗像素宽。14 m ≈ 168 px（f=1566.1, 窗 1.5 m）
-    stop_m = float(getattr(a, "stop_m", 14.0) or 14.0)
+    # 交接观察位（米）→ 单窗像素宽。默认 5.5 m（4.5–6.5 的中点）≈ 427 px（f=1566.1, 窗 1.5 m）
+    stop_m = float(getattr(a, "stop_m", 5.5) or 5.5)
     stop_px = int(round(F_PX * WIN_M / max(1.0, stop_m)))
     blind_max = float(getattr(a, "blind_push", 2.0) or 0.0)   # 最后几米盲走上限（0=关）
     watchdog = bool(getattr(a, "watchdog", True))            # "3 秒没接近"看门狗（真机默认开）
@@ -483,7 +486,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("=" * 70)
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
           % ("连飞机" if live else "桌面演练", _inj))
-    print("  I = 检测出候选    1-9 = 选候选    B = 合并开关    O = 自动接近")
+    print("  I = 检测出候选    1-9 = 选候选    B = 合并开关    O = 自动接近到观察位（默认 5.5 m / 427 px）")
     print("  U = 环视巡逻（原地 45° 一档转一圈，找到像窗户的候选就停并出编号）")
     print("  N/[ = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / V / 回车")
@@ -597,7 +600,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 tr = st["tracker"]
                 print("\n▌ 锁定 #%d  score %.2f  单窗宽 %.0f px  估距 %.1f m"
                       % (no, c.score, tr.window_width_px(), tr.dist_m()), flush=True)
-                print("▌   → 现在按 O（自动接近）或 WASD 自己靠近；到 %.0f m 左右按 T 交接"
+                print("▌   → 现在按 O（自动接近到观察位）或 WASD 自己靠近；到 %.1f m 观察位按 T 交接"
                       % stop_m, flush=True)
                 push_advice(text="锁定 #%d" % no)
                 continue
@@ -711,7 +714,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             st["handoff"] = False
                             show_cands(last_cl, "环视候选（第 %d/%d 档）" % (si + 1, n_steps))
                             push_advice(text="环视：%d 个候选" % len(last_cl.cands))
-                            print("▌   → 按数字选候选 → O 自动接近 → 到 %.0f m 左右按 T 交接"
+                            print("▌   → 按数字选候选 → O 自动接近 → 到 %.1f m 观察位按 T 交接"
                                   % stop_m, flush=True)
                             break
                         print("▌   环视：第 %d/%d 档（已转 %.0f°）没看到像窗户的"
@@ -748,7 +751,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 print("\n▌ 先 I 再按数字锁定一个候选", flush=True)
                 continue
             max_appr = float(getattr(a, "max_approach_s", 30.0) or 30.0)
-            print("\n▌ 自动接近开始（单窗宽 ≥%d px ≈ %.0f m / 跟丢 / 按键 即停；最长 %.0f s）"
+            print("\n▌ 自动接近到观察位（单窗宽 ≥%d px ≈ %.1f m / 跟丢 / 按键 即停；最长 %.0f s）"
                   % (stop_px, stop_m, max_appr), flush=True)
             reason = "达到上限"
             t_start = time.time()
@@ -839,15 +842,15 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     if not ok and tr.lost:
                         reason = getattr(tr, "reason", "") or (
                             "跟丢（连续 %d 帧没检到）" % tr.missed)
-                        # ── 最后几米"盲走"兜底（2026-12-06）────────────────
+                        # ── 最后几米"盲走"兜底（2026-12-06；2026-12-25 观察位改 5.5 m）──
                         #   近距离（窗 >150 px）模型本来就不稳（v2 尾段实测 0 框），
-                        #   但文豪的红点必须到 14 m 才收样本 → 用**最后可信的框宽**
+                        #   但到观察位（默认 5.5 m）还差一点 → 用**最后可信的框宽**
                         #   推出还差多少米，直飞这段（前视、有上限、任意键可中断）。
                         d_last = F_PX * WIN_M / max(1.0, tr.window_width_px())
                         need = d_last - stop_m
                         if blind_max > 0 and 0.2 <= need <= blind_max:
                             t_blind = need / TELEOP_XY_SPEED
-                            print("\n▌   ↳ 最后估距 %.1f m，距交接 %.1f m：盲走 %.1f m（%.2f s）"
+                            print("\n▌   ↳ 最后估距 %.1f m，距观察位 %.1f m：盲走 %.1f m（%.2f s）"
                                   % (d_last, need, need, t_blind), flush=True)
                             stop_evt.set()
                             if th is not None:
@@ -865,9 +868,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             reason += "；已按最后估距盲走 %.1f m" % need
                         break
                     if ok and wpx >= stop_px:
-                        reason = ("到达交接距离（单窗宽 %.0f px ≥ %d px ≈ %.0f m；"
-                                  "红点此时约 %.0f px）"
-                                  % (wpx, stop_px, stop_m, F_PX * DOT_D_M / max(1.0, stop_m)))
+                        reason = ("到达观察位（单窗宽 %.0f px ≥ %d px ≈ %.1f m）"
+                                  % (wpx, stop_px, stop_m))
                         break
                     # 看门狗（只在真机模式）：3 秒内框宽没涨 → 说明没在接近，停
                     now = time.time()
@@ -891,8 +893,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     time.sleep(DEADMAN)       # 松手，让它停住
             print("▌ 自动接近停止：%s；最后单窗宽 %.0f px，估距 %.1f m"
                   % (reason, tr.window_width_px(), tr.dist_m()), flush=True)
-            if ("交接距离" in reason) or ("盲走" in reason):
-                print("▌   ★ 已到交接距离：按 T 让文豪跟红点，然后 G 窗户救援", flush=True)
+            if ("观察位" in reason) or ("盲走" in reason):
+                print("▌   ★ 已到观察位：按 T 交接给文豪（之后由他用右目+位姿复核窗心/法向）", flush=True)
             continue
         # ---- 离线换帧 ----
         if k == "n" and not live:
@@ -972,8 +974,8 @@ def main():
     ap.add_argument("--merge-gap", type=float, default=0.15)
     ap.add_argument("--no-merge", action="store_true",
                     help="关闭「合并窗组」（默认开）")
-    ap.add_argument("--stop-m", type=float, default=14.0,
-                    help="交接距离(米)：到这么近就自动停并提示按 T（默认 14，文豪红点发现上限）")
+    ap.add_argument("--stop-m", type=float, default=5.5,
+                    help="交接观察位(米)：到这么近就自动停并提示按 T（默认 5.5 ≈ 手动交接区间 4.5–6.5 m 的中点；按文豪给的区间调）")
     ap.add_argument("--blind-push", type=float, default=2.0,
                     help="跟丢时按最后估距盲走的上限(米)；0=关闭。默认 2.0")
     ap.add_argument("--no-watchdog", dest="watchdog", action="store_false",
