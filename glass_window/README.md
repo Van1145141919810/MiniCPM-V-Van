@@ -79,3 +79,8 @@
   三件需文豪评估的事与完整证据表见 `docs/10`。
 - **静态 90 对回归**：覆盖 405/420=96.4%、中位 0.61 / P95 6.51 / max 8.20 px、合并框 0/561（不变）；
   observe 中位 136 ms / P95 178.6 ms（ONNX CPU；原 torch GPU 约 77/122 ms）——P95 ≤200 仍达标但余量变小。
+- **追加模拟（本地副本 what-if，非官方结果）**：`_edge_disparity` NCC 阈 0.86→0.82 + refine 移动 >2 px 回退 →
+  composite t=1.7 POSITIONED（7 帧；P95 2.21 px、nσ 1.401°）并 reconfirmed 到 t=2.2；t=2.3 `anchor_changed`（TL 3.077 px >3）。
+  把 `max_reprojection_px` 放到 4.0 → POSITIONED 保持到 t=3.0（ready 1+reconfirmed 13，hits 20），t=3.1 TL 4.09 px 再停。
+  连续帧时延：composite 中位 136–149 ms / P95 157–177；ordinary 中位 172–181 / P95 184–197 / **max 222–226**（偶发 >200）。
+  详见 `docs/10` §6。
