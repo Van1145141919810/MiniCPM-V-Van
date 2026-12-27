@@ -88,7 +88,7 @@ def _load_model():
             try:
                 from onnx_detect import OnnxWindowDetector
                 _state["model"] = OnnxWindowDetector(
-                    ONNX_PATH, IMGSZ, threads=os.environ.get("GLASS_ORT_THREADS"))
+                    ONNX_PATH, IMGSZ, threads=os.environ.get("GLASS_ORT_THREADS", "4"))
                 _state["engine"] = "onnx"
             except Exception as exc:  # 没有 onnxruntime 等 → auto 时回退 torch
                 if ENGINE == "onnx":
