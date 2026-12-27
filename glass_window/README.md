@@ -89,3 +89,6 @@
   composite 中位 97.0 / P95 142.0 / max 145.8 ms；ordinary 中位 104.8 / P95 111.1 / max 151.6 ms；**over200 = 0**。
   静态 90 对 eval 指标不变（405/420、0.61、6.51、合并 0/561），observe 中位 82.7 / P95 108.5 ms（原 136/178.6）。
   官方回放结果不变（ordinary 36 行 DONE；composite 8 行 HOLD few_matches）。
+- **再压 P95 ≤100 ms 的尝试（均回滚）**：线程池并行 17 个轮廓任务反而更慢（composite 163 / ordinary 245 ms）；
+  完全关 Canny 可到 50/61.5 ms 但覆盖 405→402；Canny 6→4 组指标不变但收益不稳定且改动 1 帧 tracked 角点。
+  同代码不同负载下时延方差大（静态中位 82.7→101.7 ms）。详见 `docs/10` §6.4。**保留的只有 `fb5df34` 的共用轮廓优化**。
