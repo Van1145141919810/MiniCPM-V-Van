@@ -27,6 +27,13 @@ observe 的输入输出（按 2026-12-25 #46 约定）
      （640 降采样后近距大窗回到训练分布，见 #46 第一轮结果）
   4) 几何自检（凸、最短边≥12 px、角点距边≥7、角序 TL→TR→BR→BL）后输出；
      track_id 用上一帧的 bbox IoU 关联（跨帧稳定，新目标取 W###）。
+
+检测引擎（2026-12-27）
+  `engine=onnx`（默认 auto）：同一个 dsE1280 权重的动态形状 ONNX（yolo26_dsE1280.onnx），
+  onnxruntime CPU 推理。原因：宿主插件冷启动限时 15 s，而 import torch+首次 CUDA predict 要 16–19 s，
+  会随机 startup_timeout；ONNX 导入+建会话+预热约 1–2 s。预处理/后处理按 ultralytics predict
+  (rect=True) 复刻，16 帧对照框数/位置/置信度与 torch 版一致（见 test_onnx_parity.py）。
+  `GLASS_ENGINE=torch` 可强制旧路径；没有 onnxruntime 或 ONNX 文件时自动回退 torch。
 """
 from __future__ import annotations
 
@@ -34,6 +41,7 @@ import os
 import sys
 import threading
 
+import cv2
 import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +54,10 @@ import quad_extract as qx  # noqa: E402
 _DEFAULT_WEIGHT = os.path.abspath(os.path.join(
     _HERE, "..", "eval", "wlab", "weights", "yolo26_dsE1280.pt"))
 WEIGHT = os.environ.get("GLASS_WEIGHT", _DEFAULT_WEIGHT)
+_DEFAULT_ONNX = os.path.abspath(os.path.join(
+    _HERE, "..", "eval", "wlab", "weights", "yolo26_dsE1280.onnx"))
+ONNX_PATH = os.environ.get("GLASS_ONNX", _DEFAULT_ONNX)
+ENGINE = os.environ.get("GLASS_ENGINE", "auto")  # auto | onnx | torch
 IMGSZ = int(os.environ.get("GLASS_IMGSZ", "640"))
 CONF = float(os.environ.get("GLASS_CONF", "0.01"))
 BOX_IOU_MIN = float(os.environ.get("GLASS_BOX_IOU", "0.3"))
@@ -56,6 +68,7 @@ TRACK_KEEP_FRAMES = 60
 _lock = threading.Lock()
 _state = {
     "model": None,
+    "engine": None,
     "tracks": {},        # id -> {"box": [...], "seen": int}
     "next_id": 1,
     "frames": 0,
@@ -66,14 +79,28 @@ def _reset_tracks():
     _state["tracks"] = {}
     _state["next_id"] = 1
     _state["frames"] = 0
+    _state["last_poly"] = {}   # track_id -> 上一帧返回的四边形（仅供选中窗格的时序一致性选候选）
 
 
 def _load_model():
     if _state["model"] is None:
-        from ultralytics import YOLO  # 延迟：宿主没装 torch 时也只会在 observe 时报错
-        if not os.path.exists(WEIGHT):
-            raise FileNotFoundError("YOLO weight not found: %s" % WEIGHT)
-        _state["model"] = YOLO(WEIGHT)
+        if ENGINE in ("auto", "onnx") and os.path.exists(ONNX_PATH):
+            try:
+                from onnx_detect import OnnxWindowDetector
+                _state["model"] = OnnxWindowDetector(
+                    ONNX_PATH, IMGSZ, threads=os.environ.get("GLASS_ORT_THREADS"))
+                _state["engine"] = "onnx"
+            except Exception as exc:  # 没有 onnxruntime 等 → auto 时回退 torch
+                if ENGINE == "onnx":
+                    raise
+                _state["model"], _state["engine"] = None, None
+                _state["onnx_error"] = repr(exc)
+        if _state["model"] is None:
+            from ultralytics import YOLO  # 延迟：宿主没装 torch 时也只会在 observe 时报错
+            if not os.path.exists(WEIGHT):
+                raise FileNotFoundError("YOLO weight not found: %s" % WEIGHT)
+            _state["model"] = YOLO(WEIGHT)
+            _state["engine"] = "torch"
     return _state["model"]
 
 
@@ -90,7 +117,10 @@ def start(context):
         model = _load_model()
         try:
             dummy = np.zeros((540, 960, 3), dtype=np.uint8)
-            model.predict(dummy, imgsz=IMGSZ, conf=CONF, verbose=False)
+            if _state["engine"] == "onnx":
+                model.warmup(dummy, conf=CONF)
+            else:
+                model.predict(dummy, imgsz=IMGSZ, conf=CONF, verbose=False)
         except Exception:
             # 预热失败不影响后续：observe 会再报错（宿主会记 provider_error）
             pass
@@ -155,9 +185,80 @@ def _assign_tracks(boxes, selected=None):
     return ids
 
 
+def _shape_residual(q, prev):
+    """去质心后逐角最大位移：相机平移不影响它，只衡量四边形「形状」变化（px）。"""
+    q = np.asarray(q, float)
+    p = np.asarray(prev, float)
+    return float(np.max(np.linalg.norm((q - q.mean(0)) - (p - p.mean(0)), axis=1)))
+
+
+def _stabilize_selected(left_bgr, item, prev_poly):
+    """选中窗格的四角时序一致性：在多档阈值给出的几乎重合的候选里，选与上一帧形状最接近的。
+
+    2026-12-27 Unity composite-5m 实测：主窗只在阈值 81/95 附近出四边形；95 档的右下角
+    偶尔从玻璃/框交界（y≈354）跳到框外沿（y≈358），而聚类的「取面积最大」总选 95 档，
+    单帧四角一跳 4–5 px → 宿主多帧重投影 conflict。这里只在**选中轨迹**上，用上一帧
+    返回的四边形做形状先验，在同簇候选（IoU≥0.5）里挑形状残差最小的那个。
+    约束：必须是本轮真实检出并 quad_valid 的轮廓；没有合适候选就原样返回，不合成角点。
+    对静态单帧评测无影响（没有 selected_track_id 时不走这里）。
+    """
+    gray = cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    best = None
+    for q, _ in qx.raw_quads_tagged(gray):
+        qq = qx.normalize_order(q)
+        if not qx.quad_valid(qq, w, h):
+            continue
+        if qx.poly_iou(qq, item["polygon"]) < 0.5:
+            continue
+        cand = qx.expand_radial(qq, qx.EXPAND_PX)
+        if not qx.quad_valid(cand, w, h):
+            continue
+        res = _shape_residual(cand, prev_poly)
+        area = float(cv2.contourArea(qq.astype(np.float32)))
+        key = (round(res, 3), -area)
+        if best is None or key < best[0]:
+            best = (key, cand, res)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _rescue_selected(left_bgr, boxes, confs, prev_poly, items):
+    """选中窗格本轮没有形状一致的候选时，用放宽 epsilon 的阈值轮廓重新找同一格。
+
+    条件：候选来自真实阈值轮廓（relaxed_quads：凸、角点距边、面积比 ±8%、YOLO 门控），
+    与上一帧四边形的形状残差 ≤8 px，且不是已有候选的重复。找不到返回 None（不合成角点）。
+    """
+    try:
+        cands = qx.relaxed_quads(left_bgr, boxes, BOX_IOU_MIN)
+    except Exception:
+        return None
+    best = None
+    for c in cands:
+        if any(qx.poly_iou(c["polygon"], it["polygon"]) >= 0.5 for it in items):
+            continue
+        res = _shape_residual(c["polygon"], prev_poly)
+        if res > 8.0:
+            continue
+        best_v, best_c = 0.0, 0.0
+        for b, cf in zip(boxes, confs):
+            v = qx.bbox_iou(c["box"], b)
+            if v > best_v:
+                best_v, best_c = v, cf
+        key = (round(res, 3), -c["area"])
+        if best is None or key < best[0]:
+            best = (key, dict(polygon=c["polygon"], box=c["box"],
+                              score=float(min(1.0, max(0.0, best_c))),
+                              rescued=True, temporal_residual_px=round(res, 3)))
+    return best[1] if best is not None else None
+
+
 def detect_boxes(left_bgr):
     """YOLO 推 960×540 左图 → [[x1,y1,x2,y2], ...], [conf, ...]。"""
     model = _load_model()
+    if _state["engine"] == "onnx":
+        return model.detect(left_bgr, conf=CONF)
     res = model.predict(left_bgr, imgsz=IMGSZ, conf=CONF, verbose=False)[0]
     boxes = res.boxes.xyxy.cpu().numpy().astype(float).tolist()
     confs = res.boxes.conf.cpu().numpy().astype(float).tolist()
@@ -194,10 +295,37 @@ def observe(left_bgr, meta):
         # 分数高的优先，最多 32 项
         items.sort(key=lambda it: -it["score"])
         items = items[:MAX_ITEMS]
+        sel = meta.get("selected_track_id")
+        prev_poly = _state["last_poly"].get(sel) if sel is not None else None
+        # 选中窗格失去形状一致的候选（漏检）时，才用放宽 epsilon 的轮廓兜底重找同一格
+        if (sel is not None and prev_poly is not None and sel in _state["tracks"]
+                and not any(_shape_residual(it["polygon"], prev_poly) <= 6.0 for it in items)):
+            rescued = _rescue_selected(left_bgr, boxes, confs, prev_poly, items)
+            if rescued is not None:
+                items.append(rescued)
+                items.sort(key=lambda it: -it["score"])
+                items = items[:MAX_ITEMS]
         if items:
-            ids = _assign_tracks([it["box"] for it in items], meta.get("selected_track_id"))
+            ids = _assign_tracks([it["box"] for it in items], sel)
+            # 兜底恢复的候选必须重新拿到选中编号；拿不到就丢弃，不制造错号/重复窗格
+            keep = [i for i, it in enumerate(items) if not it.get("rescued") or ids[i] == sel]
+            if len(keep) != len(items):
+                items = [items[i] for i in keep]
+                ids = [ids[i] for i in keep]
             for it, tid in zip(items, ids):
                 it["track_id"] = tid
+            if prev_poly is not None and sel in ids:
+                i = ids.index(sel)
+                if not items[i].get("rescued"):   # 兜底候选已经是形状最优，不再被基础候选替换
+                    fixed = _stabilize_selected(left_bgr, items[i], prev_poly)
+                    if fixed is not None:
+                        poly, res = fixed
+                        items[i]["polygon"] = poly.tolist()
+                        items[i]["box"] = qx.quad_bbox(poly)
+                        items[i]["temporal_residual_px"] = round(res, 3)
+            if items:
+                _state["last_poly"] = {tid: [list(p) for p in it["polygon"]]
+                                       for it, tid in zip(items, ids)}
         out = []
         for it in items:
             out.append({

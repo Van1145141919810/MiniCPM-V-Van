@@ -57,3 +57,25 @@
 - 结果（90 对静态）：覆盖 **405/420 = 96.4%**（corner 108/120；比之前少 1 个）· 角点中位 **0.61** / mean 1.94 / p90 5.95 / **p95 6.51** / max 8.20 · **合并框 0 / 561**（原 6/583）
 - 端到端 `run_session --localize-only`：**PATROL → SELECT（7 候选）→ 选 idx 0 → VERIFY → LOCATING**（collecting → low_parallax）——**无 HOLD** ✅
   （15 帧 balcony 同一机位 → 无视差 → 停在 LOCATING 属正常；要有视差的多视角 clip 才能到 POSITIONED）
+
+## 2026-12-27 Unity 连续双目联调（详见 `docs/10_Unity连续双目联调-20261227.md`）
+- **检测引擎 ONNX Runtime**（`onnx_detect.py`，默认 `GLASS_ENGINE=auto`）：同一个 `yolo26_dsE1280.pt` 导出
+  `eval/wlab/weights/yolo26_dsE1280.onnx`（imgsz=640、dynamic=True）。原因：`import torch`+首次 CUDA predict 冷启动
+  实测 **16–19 s** > 宿主 15 s → 随机 `HOLD startup_timeout`；ONNX 路径 `_load_model` 0.35–0.38 s + `start()` 预热
+  0.56–0.61 s，**就绪 0.94–0.98 s**，首次 observe 0.16–0.23 s、后续约 0.15 s。无 onnxruntime/ONNX 时自动回退 torch。
+  `test_onnx_parity.py`：16 帧 Unity 图上框数全同、逐框 IoU≥0.999、conf 最大差 7.24e-6。运行时依赖只新增 `onnxruntime`
+  （本机 venv_yolo 已解包安装；权重与 ONNX 不进 git，导出命令见 `docs/10`）。
+- **选中窗格时序一致性选候选**（`inspection._stabilize_selected`）：阈值 95 的右下角偶发从 y≈354 跳到 358 →
+  宿主 3 边 refine + 多帧重投影 `reprojection_conflict`；现在只在 `selected_track_id` 轨迹上，在同簇真实阈值轮廓里挑
+  与上一帧「去质心形状残差」最小者 → 6 帧连续求解（重投影 P95 1.77→2.09 px）。
+- **漏检兜底**（`quad_extract.relaxed_quads` + `inspection._rescue_selected`）：相机右移后亮反光与右竖框粘连，
+  轮廓缺口使 0.014 近似成 6–11 点 → frame8–11 等主窗候选消失。基础 `extract_quads` 不动（静态回归不变），只在选中窗格
+  无形状一致候选时放宽 epsilon（0.018…0.040，阈值轮廓，面积比 ±8%，形状残差 ≤8 px）→ 插件连跑 composite 25 帧 0 丢失。
+- **回放结果**（官方未改宿主 `run_session`）：`ordinary-4m` 36 帧 → SELECT→LOCATING 7→**POSITIONED 28**（ready 1 + reconfirmed 27）→ DONE；
+  有效更新 35/35=5 Hz、最长连续 6.8 s、间隔 0.2 s、漏检 0；ready 时 plane 3.911 m、P95 0.35 px、cσ 0.0158 m、nσ 0.351°。
+  `composite-5m` → 6 帧有效（P95 2.07 px、cσ 0.0494 m、nσ 1.563° 略超 1.5°）后 **HOLD few_matches**：宿主 `stereo.match_window`
+  的 `_edge_disparity` 对竖框 NCC 只剩 2/6 个 ≥0.86 的采样，TR/TL 视差为 None 被丢弃（本地模拟：LK 顶上→下帧
+  `refine_corners` 3→4 边把 BR 拉 +3.3 px 致 `reprojection_conflict`；跳过 refine→t=1.7 POSITIONED、t=1.9 LK 偏差致 `disparity_conflict`）。
+  三件需文豪评估的事与完整证据表见 `docs/10`。
+- **静态 90 对回归**：覆盖 405/420=96.4%、中位 0.61 / P95 6.51 / max 8.20 px、合并框 0/561（不变）；
+  observe 中位 136 ms / P95 178.6 ms（ONNX CPU；原 torch GPU 约 77/122 ms）——P95 ≤200 仍达标但余量变小。

@@ -170,6 +170,61 @@ def bbox_iou(a, b) -> float:
     return float(inter / ua) if ua > 0 else 0.0
 
 
+# ---- 选中窗格的放宽兜底（2026-12-27 Unity composite-5m）--------------------------
+# 相机横移后玻璃上的亮反光与右竖框粘连，二值轮廓出现缺口 → 0.014 近似得到 6–11 点、
+# 四点近似失败，该帧主窗候选整体消失。基础路径（extract_quads）保持不动以保证静态 90 对
+# 评测不回归（全局放宽 epsilon 实测会让覆盖 405→398、P95 6.51→7.60）；只有插件发现
+# 「选中的窗格没有形状一致的候选」时才调用这里的 relaxed_quads 重新找同一个窗格。
+EPS_FACTORS_RELAXED = (0.018, 0.022, 0.026, 0.030, 0.036, 0.040)
+RELAX_AREA_RATIO = (0.92, 1.08)
+
+
+def _quads_from_mask_relaxed(mask: np.ndarray, w: int, h: int) -> list:
+    out = []
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for c in contours:
+        area = cv2.contourArea(c, oriented=True)
+        if abs(area) < MIN_AREA:
+            continue
+        per = cv2.arcLength(c, True)
+        for eps in EPS_FACTORS_RELAXED:
+            q = cv2.approxPolyDP(c, eps * per, True)
+            if len(q) != 4 or not cv2.isContourConvex(q):
+                continue
+            q = q.reshape(4, 2).astype(np.float32)
+            if np.min(q) < MARGIN or np.any(q >= [w - MARGIN, h - MARGIN]):
+                continue
+            # 近似四边形必须保留原轮廓面积（±8%），否则可能是把 L 形/合并多格的轮廓硬压成矩形
+            qa = abs(float(cv2.contourArea(q)))
+            if not (RELAX_AREA_RATIO[0] * abs(area) <= qa <= RELAX_AREA_RATIO[1] * abs(area)):
+                continue
+            out.append(q)
+            break
+    return out
+
+
+def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
+    """放宽 epsilon 的阈值轮廓候选（只供插件在选中窗格缺候选时兜底，静态主路径不用）。"""
+    bgr = np.asarray(gray_bgr)
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    out = []
+    for t in THRESHOLDS:
+        m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY_INV)[1]
+        for q in _quads_from_mask_relaxed(m, w, h):
+            qq = normalize_order(q)
+            if not quad_valid(qq, w, h):
+                continue
+            qq = expand_radial(qq, EXPAND_PX)
+            if not quad_valid(qq, w, h):
+                continue
+            bb = quad_bbox(qq)
+            if boxes is not None and not any(bbox_iou(bb, b) >= box_iou_min for b in boxes):
+                continue
+            out.append(dict(polygon=qq.tolist(), box=bb, area=float(cv2.contourArea(qq.astype(np.float32)))))
+    return out
+
+
 def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
     """主入口：BGR 图 → 候选四边形列表（已排序、已校验）。
 
