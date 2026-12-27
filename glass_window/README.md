@@ -94,6 +94,8 @@
   **引入 overlap（§6.9）后重新 A/B 确认稳定收益，已采纳**（§6.10）：静态中位 77.6 / P95 97.9 ms；
   连续帧 composite 85.4 / P95 122.7；ordinary 88.4 / P95 98.3；max ≤138 ms、over200=0；静态指标 405/.61/6.51 不变；
   仅 ordinary 第 30 帧 tracked 四角 1–1.5 px 变化（无 truth，记录在案）。线程池仍保持回滚。
+- **Canny 4→3 组（§6.11）**：`(38,95)` 对 4 个 Canny-only 真值窗非必需 → 删；静态仍 405/.61/6.51、合并 0/558；
+  observe 中位 66.9 / P95 82.5 ms；官方回放结果不变；tracked 差异同上仅第 30 帧。Canny 默认现为三组 (15,45)(25,75)(30,90)。
 - **ORT 线程默认改为 4**（`GLASS_ORT_THREADS` 可覆盖）：detect 微基准默认全核 22.5 ms → threads=4 21.3 ms；端到端交替 A/B 快约 10–15%
   （composite 111–113 vs 126–134；ordinary 113–114 vs 129），仍 over200=0；静态 eval 指标不变。详见 `docs/10` §6.6。
 - **detect 与轮廓提取重叠（默认开启，`GLASS_OVERLAP=0` 可关）**：选窗后单线程 executor 后台跑 detect、主线程跑 `prepare_tagged`。
