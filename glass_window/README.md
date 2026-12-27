@@ -89,9 +89,11 @@
   composite 中位 97.0 / P95 142.0 / max 145.8 ms；ordinary 中位 104.8 / P95 111.1 / max 151.6 ms；**over200 = 0**。
   静态 90 对 eval 指标不变（405/420、0.61、6.51、合并 0/561），observe 中位 82.7 / P95 108.5 ms（原 136/178.6）。
   官方回放结果不变（ordinary 36 行 DONE；composite 8 行 HOLD few_matches）。
-- **再压 P95 ≤100 ms 的尝试（均回滚）**：线程池并行 17 个轮廓任务反而更慢（composite 163 / ordinary 245 ms）；
-  完全关 Canny 可到 50/61.5 ms 但覆盖 405→402；Canny 6→4 组指标不变但收益不稳定且改动 1 帧 tracked 角点。
-  同代码不同负载下时延方差大（静态中位 82.7→101.7 ms）。详见 `docs/10` §6.4。**保留的只有 `fb5df34` 的共用轮廓优化**。
+- **再压 P95 ≤100 ms 的尝试**：线程池并行 17 个轮廓任务反而更慢（composite 163 / ordinary 245 ms）；
+  完全关 Canny 可到 50/61.5 ms 但覆盖 405→402（不采用）。Canny 6→4 组曾在 §6.4 因收益不稳定回滚；
+  **引入 overlap（§6.9）后重新 A/B 确认稳定收益，已采纳**（§6.10）：静态中位 77.6 / P95 97.9 ms；
+  连续帧 composite 85.4 / P95 122.7；ordinary 88.4 / P95 98.3；max ≤138 ms、over200=0；静态指标 405/.61/6.51 不变；
+  仅 ordinary 第 30 帧 tracked 四角 1–1.5 px 变化（无 truth，记录在案）。线程池仍保持回滚。
 - **ORT 线程默认改为 4**（`GLASS_ORT_THREADS` 可覆盖）：detect 微基准默认全核 22.5 ms → threads=4 21.3 ms；端到端交替 A/B 快约 10–15%
   （composite 111–113 vs 126–134；ordinary 113–114 vs 129），仍 over200=0；静态 eval 指标不变。详见 `docs/10` §6.6。
 - **detect 与轮廓提取重叠（默认开启，`GLASS_OVERLAP=0` 可关）**：选窗后单线程 executor 后台跑 detect、主线程跑 `prepare_tagged`。
