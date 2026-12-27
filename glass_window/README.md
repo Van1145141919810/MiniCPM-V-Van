@@ -94,3 +94,6 @@
   同代码不同负载下时延方差大（静态中位 82.7→101.7 ms）。详见 `docs/10` §6.4。**保留的只有 `fb5df34` 的共用轮廓优化**。
 - **ORT 线程默认改为 4**（`GLASS_ORT_THREADS` 可覆盖）：detect 微基准默认全核 22.5 ms → threads=4 21.3 ms；端到端交替 A/B 快约 10–15%
   （composite 111–113 vs 126–134；ordinary 113–114 vs 129），仍 over200=0；静态 eval 指标不变。详见 `docs/10` §6.6。
+- **detect 与轮廓提取重叠（默认开启，`GLASS_OVERLAP=0` 可关）**：选窗后单线程 executor 后台跑 detect、主线程跑 `prepare_tagged`。
+  同负载 A/B 快约 10–20%：composite 中位 80.6–93.5 / P95 119–130 ms；ordinary 90.8–103.9 / P95 102–121 ms；max≤158.6 ms、over200=0；
+  输出逐帧与基线一致，静态指标不变。详见 `docs/10` §6.9。

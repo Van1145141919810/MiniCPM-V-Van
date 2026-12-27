@@ -44,6 +44,11 @@ import threading
 import cv2
 import numpy as np
 
+try:
+    from concurrent.futures import ThreadPoolExecutor
+except Exception:  # pragma: no cover
+    ThreadPoolExecutor = None
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
@@ -66,6 +71,11 @@ TRACK_IOU = 0.3
 TRACK_KEEP_FRAMES = 60
 
 _lock = threading.Lock()
+# 2026-12-27 夜（时延优化 ③）：选窗后 detect（ONNX，约 20 ms）与轮廓提取（cv2，约 60 ms）互相独立。
+# 用单线程 executor 把 detect 放后台，主线程同时跑 prepare_tagged（cv2 调 C++ 释放 GIL），再取结果。
+# GLASS_OVERLAP=0 可关回串行。
+_OVERLAP = (os.environ.get("GLASS_OVERLAP", "1") != "0") and ThreadPoolExecutor is not None
+_det_pool = None
 _state = {
     "model": None,
     "engine": None,
@@ -276,12 +286,22 @@ def observe(left_bgr, meta):
         raise ValueError("left_bgr shape %r 与 meta.size %r 不一致" % (left_bgr.shape[:2], (h, w)))
 
     with _lock:
-        boxes, confs = detect_boxes(left_bgr)
         sel_now = meta.get("selected_track_id")
         prepared = None
-        if sel_now is not None and sel_now in _state["last_poly"]:
+        need_prepared = sel_now is not None and sel_now in _state["last_poly"]
+        if _OVERLAP and need_prepared:
+            # 时延优化 ③：detect 与轮廓提取重叠执行
+            global _det_pool
+            if _det_pool is None:
+                _det_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="det")
+            fut = _det_pool.submit(detect_boxes, left_bgr)
             # 选中轨迹：raw 轮廓只算一次，extract_quads 与 _stabilize_selected 共用（时延优化）
             prepared = qx.prepare_tagged(cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY), w, h)
+            boxes, confs = fut.result()
+        else:
+            boxes, confs = detect_boxes(left_bgr)
+            if need_prepared:
+                prepared = qx.prepare_tagged(cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY), w, h)
         quads = qx.extract_quads(left_bgr, boxes, BOX_IOU_MIN, prepared=prepared)
 
         # 每个四边形取「与它 bbox IoU 最大的 YOLO 框」的 conf 当 score
