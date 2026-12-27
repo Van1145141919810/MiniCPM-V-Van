@@ -225,7 +225,23 @@ def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) ->
     return out
 
 
-def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
+def prepare_tagged(gray: np.ndarray, w: int, h: int) -> tuple:
+    """raw_quads_tagged + 排序/几何自检一次算好 → (tagged, [(normalized_valid_quad, is_threshold), ...])。
+
+    2026-12-27 夜（时延优化）：observe 里 extract_quads 与本插件的 _stabilize_selected 原先各自
+    调用一次 raw_quads_tagged（多档阈值+Canny 轮廓，约占 observe 的 1/3 时间）。两者用同一份
+    (gray, w, h) 时结果相同，这里提供一次算好、两处复用的接口；行为不变。
+    """
+    tagged = raw_quads_tagged(gray)
+    nl = []
+    for q, k in tagged:
+        qq = normalize_order(q)
+        if quad_valid(qq, w, h):
+            nl.append((qq, k))
+    return tagged, nl
+
+
+def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, prepared=None) -> list:
     """主入口：BGR 图 → 候选四边形列表（已排序、已校验）。
 
     boxes: 可选 YOLO 框 [[x1,y1,x2,y2], ...]（用于门控：四边形 bbox 与某框 IoU≥box_iou_min 才留）。
@@ -235,13 +251,11 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) ->
     if bgr.ndim != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
         raise ValueError("left_bgr 须为 HxWx3 uint8 BGR")
     h, w = bgr.shape[:2]
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    tagged = raw_quads_tagged(gray)
-    nl = []
-    for q, k in tagged:
-        qq = normalize_order(q)
-        if quad_valid(qq, w, h):
-            nl.append((qq, k))
+    if prepared is None:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        tagged, nl = prepare_tagged(gray, w, h)
+    else:
+        tagged, nl = prepared
     picks = cluster_pick(nl)
     out = []
     for q in picks:

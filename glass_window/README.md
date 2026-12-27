@@ -84,3 +84,8 @@
   把 `max_reprojection_px` 放到 4.0 → POSITIONED 保持到 t=3.0（ready 1+reconfirmed 13，hits 20），t=3.1 TL 4.09 px 再停。
   连续帧时延：composite 中位 136–149 ms / P95 157–177；ordinary 中位 172–181 / P95 184–197 / **max 222–226**（偶发 >200）。
   详见 `docs/10` §6。
+- **时延优化（12-27 夜，已提交）**：`_stabilize_selected` 原先每帧重算一遍 `raw_quads_tagged`（与 `extract_quads` 重复）→
+  `quad_extract.prepare_tagged` 一次算好、两处共用（`prepared=` 参数）。结果逐帧不变（49/49、71/71 条一致），时延：
+  composite 中位 97.0 / P95 142.0 / max 145.8 ms；ordinary 中位 104.8 / P95 111.1 / max 151.6 ms；**over200 = 0**。
+  静态 90 对 eval 指标不变（405/420、0.61、6.51、合并 0/561），observe 中位 82.7 / P95 108.5 ms（原 136/178.6）。
+  官方回放结果不变（ordinary 36 行 DONE；composite 8 行 HOLD few_matches）。

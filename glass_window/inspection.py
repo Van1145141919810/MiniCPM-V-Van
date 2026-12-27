@@ -192,7 +192,7 @@ def _shape_residual(q, prev):
     return float(np.max(np.linalg.norm((q - q.mean(0)) - (p - p.mean(0)), axis=1)))
 
 
-def _stabilize_selected(left_bgr, item, prev_poly):
+def _stabilize_selected(valid_tagged, item, prev_poly, shape):
     """选中窗格的四角时序一致性：在多档阈值给出的几乎重合的候选里，选与上一帧形状最接近的。
 
     2026-12-27 Unity composite-5m 实测：主窗只在阈值 81/95 附近出四边形；95 档的右下角
@@ -201,14 +201,12 @@ def _stabilize_selected(left_bgr, item, prev_poly):
     返回的四边形做形状先验，在同簇候选（IoU≥0.5）里挑形状残差最小的那个。
     约束：必须是本轮真实检出并 quad_valid 的轮廓；没有合适候选就原样返回，不合成角点。
     对静态单帧评测无影响（没有 selected_track_id 时不走这里）。
+    valid_tagged: quad_extract.prepare_tagged() 的第二个返回值（已 normalize_order + quad_valid）。
+    shape: (h, w)。时延优化：复用 extract_quads 已算过的 raw 结果，不再重复跑阈值+Canny。
     """
-    gray = cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
+    h, w = shape
     best = None
-    for q, _ in qx.raw_quads_tagged(gray):
-        qq = qx.normalize_order(q)
-        if not qx.quad_valid(qq, w, h):
-            continue
+    for qq, _ in valid_tagged:
         if qx.poly_iou(qq, item["polygon"]) < 0.5:
             continue
         cand = qx.expand_radial(qq, qx.EXPAND_PX)
@@ -279,7 +277,12 @@ def observe(left_bgr, meta):
 
     with _lock:
         boxes, confs = detect_boxes(left_bgr)
-        quads = qx.extract_quads(left_bgr, boxes, BOX_IOU_MIN)
+        sel_now = meta.get("selected_track_id")
+        prepared = None
+        if sel_now is not None and sel_now in _state["last_poly"]:
+            # 选中轨迹：raw 轮廓只算一次，extract_quads 与 _stabilize_selected 共用（时延优化）
+            prepared = qx.prepare_tagged(cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY), w, h)
+        quads = qx.extract_quads(left_bgr, boxes, BOX_IOU_MIN, prepared=prepared)
 
         # 每个四边形取「与它 bbox IoU 最大的 YOLO 框」的 conf 当 score
         items = []
@@ -316,8 +319,8 @@ def observe(left_bgr, meta):
                 it["track_id"] = tid
             if prev_poly is not None and sel in ids:
                 i = ids.index(sel)
-                if not items[i].get("rescued"):   # 兜底候选已经是形状最优，不再被基础候选替换
-                    fixed = _stabilize_selected(left_bgr, items[i], prev_poly)
+                if not items[i].get("rescued") and prepared is not None:   # 兜底候选已经是形状最优，不再被基础候选替换
+                    fixed = _stabilize_selected(prepared[1], items[i], prev_poly, (h, w))
                     if fixed is not None:
                         poly, res = fixed
                         items[i]["polygon"] = poly.tolist()
