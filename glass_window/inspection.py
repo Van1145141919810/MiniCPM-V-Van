@@ -69,6 +69,11 @@ BOX_IOU_MIN = float(os.environ.get("GLASS_BOX_IOU", "0.3"))
 MAX_ITEMS = 32
 TRACK_IOU = 0.3
 TRACK_KEEP_FRAMES = 60
+# 2026-12-28（文豪反馈）：同形邻窗防串格 / 短缺测检索门控
+TRACK_POS_FRAC = 0.30      # 候选质心相对上一帧质心的最大位移 = FRAC*sqrt(prev_area)+4 px
+TRACK_AREA_LO = 0.65       # 候选面积 / 上一帧面积 的允许范围（同格尺度）
+TRACK_AREA_HI = 1.55
+RESCUE_MAX_AGE_FRAMES = 12  # 只对「短缺失」（≤12 次曝光）用旧形状+位置门控救援；更久就缺测
 
 _lock = threading.Lock()
 # 2026-12-27 夜（时延优化 ③）：选窗后 detect（ONNX，约 20 ms）与轮廓提取（cv2，约 60 ms）互相独立。
@@ -142,14 +147,23 @@ def cancel():
         _reset_tracks()
 
 
-def _assign_tracks(boxes, selected=None):
-    """给本帧的框分配跨帧稳定的 id（按上一帧 bbox IoU 贪心）。
+def _expire_tracks(frame):
+    """按每次曝光逐轨计时：超过 TRACK_KEEP_FRAMES 没见的轨道连同记忆一起过期（匹配前调用）。"""
+    tr = _state["tracks"]
+    lp = _state["last_poly"]
+    for tid in [k for k, v in tr.items() if frame - v["seen"] > TRACK_KEEP_FRAMES]:
+        tr.pop(tid, None)
+        lp.pop(tid, None)
 
-    boxes: [[x1,y1,x2,y2], ...] （与返回 items 一一对应）
-    返回 list[str]
+
+def _assign_tracks(boxes, selected, frame):
+    """给本帧的框分配跨帧稳定的 id（按上一帧 bbox IoU 贪心）。只计算、不改轨道状态。
+
+    2026-12-28（文豪反馈）：匹配前先过期（_expire_tracks）；轨道/记忆只在候选通过全部校验后
+    由 _commit_tracks 提交（候选验证通过后再更新轨迹）。
     """
     tr = _state["tracks"]
-    frame = _state["frames"]
+    _expire_tracks(frame)
     pairs = []
     for i, b in enumerate(boxes):
         for tid, t in tr.items():
@@ -184,15 +198,36 @@ def _assign_tracks(boxes, selected=None):
         if ids[i] is None:
             ids[i] = "W%03d" % _state["next_id"]
             _state["next_id"] += 1
-    # 更新状态：被匹配的 track 刷新；新 track 登记
-    for i, tid in enumerate(ids):
-        tr[tid] = {"box": list(map(float, boxes[i])), "seen": frame}
-    # 清理长时间没见的
-    for tid in list(tr):
-        if frame - tr[tid]["seen"] > TRACK_KEEP_FRAMES:
-            del tr[tid]
-    _state["frames"] = frame + 1
     return ids
+
+
+def _commit_tracks(items, ids, frame):
+    """候选通过几何/稳定化/复查后才写入轨道与记忆（last_poly 按轨持久，不再整表覆盖）。"""
+    tr = _state["tracks"]
+    lp = _state["last_poly"]
+    for it, tid in zip(items, ids):
+        tr[tid] = {"box": list(map(float, it["box"])), "seen": frame}
+        lp[tid] = [list(p) for p in it["polygon"]]
+
+
+def _poly_geom(poly):
+    p = np.asarray(poly, float)
+    c = p.mean(axis=0)
+    a = abs(float(cv2.contourArea(p.astype(np.float32))))
+    return c, a
+
+
+def _pos_scale_ok(cand_poly, prev_poly):
+    """同格的位置+尺度门控：质心不能离上一帧太远，面积不能差太多（挡同形邻窗）。"""
+    c1, a1 = _poly_geom(cand_poly)
+    c2, a2 = _poly_geom(prev_poly)
+    if a2 <= 1e-6:
+        return True
+    lim = TRACK_POS_FRAC * float(np.sqrt(a2)) + 4.0
+    if float(np.linalg.norm(c1 - c2)) > lim:
+        return False
+    r = a1 / a2
+    return TRACK_AREA_LO <= r <= TRACK_AREA_HI
 
 
 def _shape_residual(q, prev):
@@ -220,6 +255,7 @@ def _stabilize_selected(valid_tagged, item, prev_poly, shape):
         if qx.poly_iou(qq, item["polygon"]) < 0.5:
             continue
         cand = qx.expand_radial(qq, qx.EXPAND_PX)
+        cand = qx.complete_br(cand, h)
         if not qx.quad_valid(cand, w, h):
             continue
         res = _shape_residual(cand, prev_poly)
@@ -232,11 +268,14 @@ def _stabilize_selected(valid_tagged, item, prev_poly, shape):
     return best[1], best[2]
 
 
-def _rescue_selected(left_bgr, boxes, confs, prev_poly, items):
+def _rescue_selected(left_bgr, boxes, confs, prev_poly, items, hint_box=None):
     """选中窗格本轮没有形状一致的候选时，用放宽 epsilon 的阈值轮廓重新找同一格。
 
-    条件：候选来自真实阈值轮廓（relaxed_quads：凸、角点距边、面积比 ±8%、YOLO 门控），
-    与上一帧四边形的形状残差 ≤8 px，且不是已有候选的重复。找不到返回 None（不合成角点）。
+    2026-12-28（文豪反馈）：先按**位置和尺度**限定搜索区，再比较形状：
+      * _pos_scale_ok(cand, prev_poly)：质心位移 ≤ 0.30*sqrt(prev_area)+4 px，面积比 0.65–1.55；
+      * 若有宿主可选提示 projected_box：候选质心还须落在该框（外扩 25%）内；
+      * 仍要求与上一帧形状残差 ≤8 px、不是已有候选的重复、来自真实阈值轮廓并经 YOLO 门控。
+    找不到返回 None（不合成角点）。这样远处同形邻窗不会阻断救援、也抢不走最佳候选。
     """
     try:
         cands = qx.relaxed_quads(left_bgr, boxes, BOX_IOU_MIN)
@@ -246,6 +285,15 @@ def _rescue_selected(left_bgr, boxes, confs, prev_poly, items):
     for c in cands:
         if any(qx.poly_iou(c["polygon"], it["polygon"]) >= 0.5 for it in items):
             continue
+        if not _pos_scale_ok(c["polygon"], prev_poly):
+            continue
+        if hint_box is not None:
+            hb = np.asarray(hint_box, float)
+            hx0, hy0, hx1, hy1 = hb[0], hb[1], hb[2], hb[3]
+            mx, my = 0.25 * (hx1 - hx0), 0.25 * (hy1 - hy0)
+            cc = np.asarray(c["polygon"], float).mean(axis=0)
+            if not (hx0 - mx <= cc[0] <= hx1 + mx and hy0 - my <= cc[1] <= hy1 + my):
+                continue
         res = _shape_residual(c["polygon"], prev_poly)
         if res > 8.0:
             continue
@@ -260,6 +308,35 @@ def _rescue_selected(left_bgr, boxes, confs, prev_poly, items):
                               score=float(min(1.0, max(0.0, best_c))),
                               rescued=True, temporal_residual_px=round(res, 3)))
     return best[1] if best is not None else None
+
+
+def _validate_stabilized(poly, boxes, confs, other_items, w, h):
+    """稳定化替换轮廓后复查：几何合法、YOLO 支持、未合并多格；通过则给 (box,score)，否则 None。"""
+    poly = np.asarray(poly, float)
+    if poly.shape != (4, 2) or not qx.quad_valid(poly, w, h):
+        return None
+    bb = qx.quad_bbox(poly)
+    best_v, best_c = 0.0, 0.0
+    for b, c in zip(boxes, confs):
+        v = qx.bbox_iou(bb, b)
+        if v > best_v:
+            best_v, best_c = v, c
+    if best_v < BOX_IOU_MIN:      # 没有 YOLO 支持 → 不用替换后的轮廓
+        return None
+    area = abs(float(cv2.contourArea(poly.astype(np.float32))))
+    inside = 0
+    inside_area = 0.0
+    pf = poly.astype(np.float32)
+    for it in other_items:
+        ob = it["box"]
+        oc = ((ob[0] + ob[2]) * 0.5, (ob[1] + ob[3]) * 0.5)
+        oa = abs(float((ob[2] - ob[0]) * (ob[3] - ob[1])))
+        if oa < 0.8 * area and cv2.pointPolygonTest(pf, (float(oc[0]), float(oc[1])), False) >= 0:
+            inside += 1
+            inside_area += oa
+    if inside >= 2 and inside_area >= 0.5 * area:   # 合并多格 → 不用
+        return None
+    return bb, float(min(1.0, max(0.0, best_c)))
 
 
 def detect_boxes(left_bgr):
@@ -286,6 +363,9 @@ def observe(left_bgr, meta):
         raise ValueError("left_bgr shape %r 与 meta.size %r 不一致" % (left_bgr.shape[:2], (h, w)))
 
     with _lock:
+        frame = _state["frames"]          # 每次曝光推进一帧（全空帧也老化）
+        _state["frames"] = frame + 1
+        _expire_tracks(frame)             # 匹配前先过期
         sel_now = meta.get("selected_track_id")
         prepared = None
         need_prepared = sel_now is not None and sel_now in _state["last_poly"]
@@ -320,16 +400,28 @@ def observe(left_bgr, meta):
         items = items[:MAX_ITEMS]
         sel = meta.get("selected_track_id")
         prev_poly = _state["last_poly"].get(sel) if sel is not None else None
-        # 选中窗格失去形状一致的候选（漏检）时，才用放宽 epsilon 的轮廓兜底重找同一格
-        if (sel is not None and prev_poly is not None and sel in _state["tracks"]
-                and not any(_shape_residual(it["polygon"], prev_poly) <= 6.0 for it in items)):
-            rescued = _rescue_selected(left_bgr, boxes, confs, prev_poly, items)
-            if rescued is not None:
-                items.append(rescued)
-                items.sort(key=lambda it: -it["score"])
-                items = items[:MAX_ITEMS]
+        hint_box = None
+        hb = meta.get("projected_box")
+        if isinstance(hb, (list, tuple)) and len(hb) == 4:
+            try:
+                hb = [float(x) for x in hb]
+                if hb[2] > hb[0] and hb[3] > hb[1]:
+                    hint_box = hb
+            except (TypeError, ValueError):
+                hint_box = None
+        # 选中窗格失去「同位置同尺度且形状一致」的候选（漏检）时，才用放宽 epsilon 的轮廓兜底重找同一格
+        if sel is not None and prev_poly is not None and sel in _state["tracks"]:
+            age = frame - _state["tracks"][sel]["seen"]
+            covered = any(_shape_residual(it["polygon"], prev_poly) <= 6.0
+                          and _pos_scale_ok(it["polygon"], prev_poly) for it in items)
+            if not covered and age <= RESCUE_MAX_AGE_FRAMES:
+                rescued = _rescue_selected(left_bgr, boxes, confs, prev_poly, items, hint_box=hint_box)
+                if rescued is not None:
+                    items.append(rescued)
+                    items.sort(key=lambda it: -it["score"])
+                    items = items[:MAX_ITEMS]
         if items:
-            ids = _assign_tracks([it["box"] for it in items], sel)
+            ids = _assign_tracks([it["box"] for it in items], sel, frame)
             # 兜底恢复的候选必须重新拿到选中编号；拿不到就丢弃，不制造错号/重复窗格
             keep = [i for i, it in enumerate(items) if not it.get("rescued") or ids[i] == sel]
             if len(keep) != len(items):
@@ -343,12 +435,16 @@ def observe(left_bgr, meta):
                     fixed = _stabilize_selected(prepared[1], items[i], prev_poly, (h, w))
                     if fixed is not None:
                         poly, res = fixed
-                        items[i]["polygon"] = poly.tolist()
-                        items[i]["box"] = qx.quad_bbox(poly)
-                        items[i]["temporal_residual_px"] = round(res, 3)
+                        checked = _validate_stabilized(poly, boxes, confs,
+                                                       items[:i] + items[i + 1:], w, h)
+                        if checked is not None:   # 复查不通过 → 保持原候选，不用替换后的轮廓
+                            bb, sc = checked
+                            items[i]["polygon"] = poly.tolist()
+                            items[i]["box"] = bb
+                            items[i]["score"] = sc
+                            items[i]["temporal_residual_px"] = round(res, 3)
             if items:
-                _state["last_poly"] = {tid: [list(p) for p in it["polygon"]]
-                                       for it, tid in zip(items, ids)}
+                _commit_tracks(items, ids, frame)   # 全部校验通过后才更新轨迹/记忆
         out = []
         for it in items:
             out.append({

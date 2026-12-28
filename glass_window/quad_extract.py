@@ -203,6 +203,38 @@ def _quads_from_mask_relaxed(mask: np.ndarray, w: int, h: int) -> list:
     return out
 
 
+def complete_br(q, height, min_change: float = 10.0) -> np.ndarray:
+    """透视补齐右下角（BR）：当检测到的 BR 明显偏离矩形透视约束时，用 TL/TR/BL + 地平线推出。
+
+    2026-12-28（文豪反馈 + Unity 玻璃中面真值）：composite-5m 的右下角被底框/反光遮住，
+    contour 给出的 BR 比玻璃中面投影高约 14–15 px，而 TL/TR/BL 均在 1–3 px 内；所有 raw 候选
+    都没有 BR 正确的（不是选集问题）。对「竖直边保持竖直（零滚转）」的相机，水平边延长线交于
+    地平线 y=cy（主点行）；用零滚转近似 cy=height/2：顶边 TL→TR 与 y=cy 交于水平消失点 VP，
+    底边必过 BL 与 VP，与右竖边 x=TR.x 的交点即 BR。
+    只在 |预测−检测| > max(min_change, 10 px) 时替换（否则保持检测值）；替换后仍须过 quad_valid。
+    静态 90 对（旧外框真值）实测：门控 10 px 时覆盖/误差完全不变；Unity composite 25 帧
+    平均角点误差中位 5.59→2.32 px（P95 5.92→2.68）。
+    """
+    q = np.asarray(q, float)
+    TL, TR, BR, BL = q
+    cy = float(height) / 2.0
+    dy = TR[1] - TL[1]
+    dx = TR[0] - TL[0]
+    if abs(dy) < 1e-6:
+        return q
+    xvp = TL[0] + (cy - TL[1]) * dx / dy
+    if abs(xvp - BL[0]) < 1e-6:
+        return q
+    yb = BL[1] + (TR[0] - BL[0]) * (cy - BL[1]) / (xvp - BL[0])
+    if not (0.0 < yb < float(height)):
+        return q
+    if abs(yb - BR[1]) <= max(min_change, 10.0):
+        return q
+    q2 = q.copy()
+    q2[2, 1] = yb
+    return q2
+
+
 def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
     """放宽 epsilon 的阈值轮廓候选（只供插件在选中窗格缺候选时兜底，静态主路径不用）。"""
     bgr = np.asarray(gray_bgr)
@@ -216,6 +248,7 @@ def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) ->
             if not quad_valid(qq, w, h):
                 continue
             qq = expand_radial(qq, EXPAND_PX)
+            qq = complete_br(qq, h)
             if not quad_valid(qq, w, h):
                 continue
             bb = quad_bbox(qq)
@@ -260,6 +293,7 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
     out = []
     for q in picks:
         q = expand_radial(q, EXPAND_PX)
+        q = complete_br(q, h)
         if not quad_valid(q, w, h):
             continue
         bb = quad_bbox(q)
