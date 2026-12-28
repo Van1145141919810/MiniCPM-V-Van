@@ -280,18 +280,16 @@ def _rescue_selected(left_bgr, boxes, confs, prev_poly, items, hint_box=None):
     # 2026-12-28 晚：选中轨本轮无形状一致候选时，除放宽阈值轮廓外再用「凸包后备」找非凸暗区
     # （J1 124–138 目标格轮廓 5–9 顶点/非凸 → 默认候选池没有；凸包只在这里用，默认池不注入）
     cands = []
-    for fn in (qx.relaxed_quads, qx.hull_quads):
+    for fn, is_hull in ((qx.relaxed_quads, False), (qx.hull_quads, True)):
         try:
-            cands += fn(left_bgr, boxes, BOX_IOU_MIN)
+            cands += [(c, is_hull) for c in fn(left_bgr, boxes, BOX_IOU_MIN)]
         except Exception:
             pass
     if not cands:
         return None
     best = None
-    for c in cands:
+    for c, is_hull in cands:
         if any(qx.poly_iou(c["polygon"], it["polygon"]) >= 0.5 for it in items):
-            continue
-        if not _pos_scale_ok(c["polygon"], prev_poly):
             continue
         if hint_box is not None:
             hb = np.asarray(hint_box, float)
@@ -301,8 +299,24 @@ def _rescue_selected(left_bgr, boxes, confs, prev_poly, items, hint_box=None):
             if not (hx0 - mx <= cc[0] <= hx1 + mx and hy0 - my <= cc[1] <= hy1 + my):
                 continue
         res = _shape_residual(c["polygon"], prev_poly)
-        if res > 8.0:
-            continue
+        if is_hull:
+            # 2026-12-28 晚（J1 50–92）：凸包候选多用于「轮廓非凸/被反光拆分」的选中格，
+            # 目标快速抵近时逐帧位移可达 ~100 px（实测），故对凸包候选单独放宽位置/形状门限；
+            # relaxed 候选仍走原门限（0.30*sqrt(prev_area)+4、面积比 0.65–1.55、形状残差≤8）。
+            c1, a1 = _poly_geom(c["polygon"]); c2, a2 = _poly_geom(prev_poly)
+            if a2 <= 1e-6:
+                continue
+            if float(np.linalg.norm(c1 - c2)) > 0.60 * float(np.sqrt(a2)) + 12.0:
+                continue
+            if not (0.60 <= a1 / a2 <= 1.60):
+                continue
+            if res > 18.0:
+                continue
+        else:
+            if not _pos_scale_ok(c["polygon"], prev_poly):
+                continue
+            if res > 8.0:
+                continue
         best_v, best_c = 0.0, 0.0
         for b, cf in zip(boxes, confs):
             v = qx.bbox_iou(c["box"], b)
@@ -430,6 +444,34 @@ def observe(left_bgr, meta):
                     items = items[:MAX_ITEMS]
         if items:
             ids = _assign_tracks([it["box"] for it in items], sel, frame)
+            # 2026-12-28 晚（J3 15/47、J1 早段）：选中轨本轮有一个「形状残差≤6 且位置/尺度通过」的候选，
+            # 但它被 bbox IoU<TRACK_IOU 分到了别的 id（小窗/快速移动时常见）→ 让该候选保持选中编号
+            # （同格身份优先于框 IoU；若 sel 被别的候选占用，给它改发新号，避免重复号）。
+            if sel is not None and prev_poly is not None and not any(it.get("rescued") for it in items):
+                best_i, best_res = None, None
+                for i, it in enumerate(items):
+                    if not _pos_scale_ok(it["polygon"], prev_poly):
+                        continue
+                    r = _shape_residual(it["polygon"], prev_poly)
+                    if r <= 6.0 and (best_res is None or r < best_res):
+                        best_i, best_res = i, r
+                if best_i is not None and ids[best_i] != sel:
+                    for i in range(len(ids)):
+                        if ids[i] == sel:
+                            ids[i] = "W%03d" % _state["next_id"]
+                            _state["next_id"] += 1
+                    ids[best_i] = sel
+            # 2026-12-28 晚（J1 50–92）：救援候选已过位置/尺度/形状/YOLO 门控；目标快速抵近时一帧可移
+            # ~90–100 px，bbox IoU 会 <TRACK_IOU=0.3 导致被分新号并被下面的 keep 丢弃 → 直接归选中轨。
+            # 若 sel 已被某个非救援候选占用（bbox 匹配到别的框），把那个候选改发新号，避免重复号。
+            rescued_idx = [i for i, it in enumerate(items) if it.get("rescued")]
+            if sel is not None and rescued_idx:
+                for i in range(len(ids)):
+                    if i not in rescued_idx and ids[i] == sel:
+                        ids[i] = "W%03d" % _state["next_id"]
+                        _state["next_id"] += 1
+                for i in rescued_idx:
+                    ids[i] = sel
             # 兜底恢复的候选必须重新拿到选中编号；拿不到就丢弃，不制造错号/重复窗格
             keep = [i for i, it in enumerate(items) if not it.get("rescued") or ids[i] == sel]
             if len(keep) != len(items):
