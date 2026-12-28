@@ -44,15 +44,19 @@ def _quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
 
 
 def raw_quads_tagged(gray: np.ndarray) -> list:
-    """多档阈值 + Canny 的全部 4 点凸四边形候选 → [(quad, is_threshold), ...]。"""
+    """多档阈值 + Canny 的全部 4 点凸四边形候选 → [(quad, tag), ...]。
+
+    tag：阈值候选 = 该候选的来源阈值（40/54/.../190）；Canny 候选 = None。
+    （2026-12-28 晚：原先只记 is_threshold 布尔，选集无法区分阈值层；改为保留阈值数值。）
+    """
     h, w = gray.shape
     qs = []
     for t in THRESHOLDS:
         m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY_INV)[1]
-        qs.extend((q, True) for q in _quads_from_mask(m, w, h))
+        qs.extend((q, t) for q in _quads_from_mask(m, w, h))
     for lo, hi in CANNY:
         m = cv2.Canny(gray, lo, hi)
-        qs.extend((q, False) for q in _quads_from_mask(m, w, h))
+        qs.extend((q, None) for q in _quads_from_mask(m, w, h))
     return qs
 
 
@@ -124,8 +128,14 @@ def cluster_max_area(qs: list, thr: float = CLUSTER_IOU) -> list:
 
 
 def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU) -> list:
-    """按 IoU≥thr 聚类（贪心）；每组**优先阈值轮廓**（is_threshold=True）里取面积最大，
-    没有阈值成员时才用 Canny 成员（Canny 只补阈值看不到的窗）。"""
+    """按 IoU≥thr 聚类（贪心）；每组**优先最低阈值层**（阈值最小的一档），该层内取面积最大；
+    没有阈值成员时才用 Canny 成员（Canny 只补阈值看不到的窗）。
+
+    2026-12-28 晚（旧静态 small 选集修复）：原先组内跨阈值「取面积最大」——small 视图中
+    高阈值会把窗框外侧的浅灰过渡带一起圈进来（t190 面积 39729、误差 6.47 px），而最低阈值
+    t40 的面积 35960、误差 0.61 px 被丢掉。改为最低阈值层优先后，405 匹配窗中位 0.64、P95 6.51→3.6
+    左右；再叠加下方外沿实测（refine_outer_edges）→ P95 1.64。
+    """
     clusters = []
     for q, k in qs_tagged:
         placed = False
@@ -138,8 +148,12 @@ def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU) -> list:
             clusters.append([(q, k)])
     picks = []
     for cl in clusters:
-        tk = [q for q, k in cl if k]
-        cand = tk if tk else [q for q, k in cl]
+        tk = [(q, k) for q, k in cl if k is not None]
+        if tk:
+            tmin = min(k for q, k in tk)
+            cand = [q for q, k in tk if k == tmin]
+        else:
+            cand = [q for q, k in cl]
         picks.append(max(cand, key=lambda x: float(cv2.contourArea(np.asarray(x, np.float32)))))
     return picks
 
@@ -235,6 +249,106 @@ def complete_br(q, height, min_change: float = 10.0) -> np.ndarray:
     return q2
 
 
+# ===== 外沿实测（2026-12-28 晚）：沿每条边外法线测黑框带宽 → 把内沿四边形推到黑框外沿 =====
+# 旧静态 corner/grid 的轮廓常落在「玻璃→黑框」内沿，truth（frame_outer）在暗带外沿。
+# 触发条件（1620 条边统计）：本缘是亮→暗下降段（g(-1)-g(0)、g(-2)-g(0) ≥ OUTER_T1）、
+# 紧邻窄暗带（内侧最亮 − 暗槽 ≥ OUTER_INNER_MIN）、暗槽→亮边宽度 ≤ OUTER_MAX_WIDTH、
+# 亮起幅度 ≥ OUTER_MIN_RISE、且位移 ≤ OUTER_CROSS_MAX（排除相邻窗格暗框/玻璃的误触发）。
+# 命中 ≥2 条边时用已触发边位移中位数补齐被暗色相邻框遮住的边；只命中 1 条时不补。
+OUTER_T1 = 6.0
+OUTER_INNER_MIN = 10.0
+OUTER_DARK_MARGIN = 15.0
+OUTER_MAX_WIDTH = 5.5
+OUTER_MIN_RISE = 15.0
+OUTER_CROSS_MAX = 6.2
+OUTER_FILL_MIN = 2
+_OUTER_DS = np.arange(-6.0, 15.0 + 1e-9, 0.25)
+
+
+def _outer_profile(gray, p0, p1, n):
+    """沿边（取中间 12%–88%）在每条外法线距离 d∈[-6,15] 上采样灰度的中位数 → 1D 剖面。"""
+    L = float(np.linalg.norm(np.asarray(p1, float) - np.asarray(p0, float)))
+    ts = np.linspace(0.12, 0.88, max(12, int(L)))
+    p0 = np.asarray(p0, float); p1 = np.asarray(p1, float)
+    xs = p0[0] + (p1[0] - p0[0]) * ts[:, None] + n[0] * _OUTER_DS[None, :]
+    ys = p0[1] + (p1[1] - p0[1]) * ts[:, None] + n[1] * _OUTER_DS[None, :]
+    h, w = gray.shape
+    xs = np.clip(xs, 0, w - 1.001); ys = np.clip(ys, 0, h - 1.001)
+    x0 = xs.astype(int); y0 = ys.astype(int); fx = xs - x0; fy = ys - y0
+    vals = (gray[y0, x0] * (1 - fx) * (1 - fy) + gray[y0, x0 + 1] * fx * (1 - fy)
+            + gray[y0 + 1, x0] * (1 - fx) * fy + gray[y0 + 1, x0 + 1] * fx * fy)
+    return np.median(vals, axis=0)
+
+
+def outer_edge_shift(prof):
+    """由 1D 灰度剖面（d 从 -6 到 15，步长 0.25）判断该边是否从内沿外扩，返回位移 px（0=不动）。"""
+    g = lambda d: float(np.interp(d, _OUTER_DS, prof))
+    gm3, gm2, gm1, g0 = g(-3.0), g(-2.0), g(-1.0), g(0.0)
+    inner = max(gm3, gm2, gm1)
+    cand = np.arange(0.25, 3.01, 0.25)
+    m, dm = min(((g(d), d) for d in cand), key=lambda x: x[0])
+    if not (gm1 - g0 >= OUTER_T1 and gm2 - g0 >= OUTER_T1):
+        return 0.0
+    if inner - m < OUTER_INNER_MIN:
+        return 0.0
+    level = m + OUTER_DARK_MARGIN
+    d = dm
+    while d < 14.0 and g(d) < level:
+        d += 0.25
+    if d >= 13.9 or (d - dm) > OUTER_MAX_WIDTH:
+        return 0.0
+    post = max(g(dd) for dd in np.arange(d, min(15.0, d + 4.0) + 1e-9, 0.25))
+    if post - m < OUTER_MIN_RISE:
+        return 0.0
+    gp, gc = g(d - 0.25), g(d)
+    cross = (d - 0.25) + 0.25 * (level - gp) / max(gc - gp, 1e-6)
+    if cross <= 0.0 or cross > OUTER_CROSS_MAX:
+        return 0.0
+    return float(cross)
+
+
+def _expand_quad_edges(dp, shifts):
+    """把每条边沿其外法线平移 shifts[ei] px，新四角 = 相邻两条平移后直线的交点。"""
+    dp = np.asarray(dp, float); C = dp.mean(0); lines = []
+    for ei, (a, b) in enumerate(((0, 1), (1, 2), (2, 3), (3, 0))):
+        n = (dp[a] + dp[b]) / 2.0 - C
+        n = n / max(np.linalg.norm(n), 1e-9)
+        lines.append((dp[a] + n * shifts[ei], dp[b] + n * shifts[ei]))
+    out = []
+    for ci in range(4):
+        (p1, p2), (p3, p4) = lines[(ci - 1) % 4], lines[ci]
+        den = (p1[0] - p2[0]) * (p3[1] - p4[1]) - (p1[1] - p2[1]) * (p3[0] - p4[0])
+        if abs(den) < 1e-9:
+            out.append(dp[ci]); continue
+        px = ((p1[0] * p2[1] - p1[1] * p2[0]) * (p3[0] - p4[0]) - (p1[0] - p2[0]) * (p3[0] * p4[1] - p3[1] * p4[0])) / den
+        py = ((p1[0] * p2[1] - p1[1] * p2[0]) * (p3[1] - p4[1]) - (p1[1] - p2[1]) * (p3[0] * p4[1] - p3[1] * p4[0])) / den
+        out.append(np.array([px, py], float))
+    return np.array(out)
+
+
+def refine_outer_edges(gray, quad, w, h):
+    """对一个已通过校验的四角做「内沿→黑框外沿」实测修正；无触发或修正后非法则原样返回。"""
+    dp = np.asarray(quad, float)
+    if dp.shape != (4, 2):
+        return dp
+    C = dp.mean(0); shifts = []
+    for ei, (a, b) in enumerate(((0, 1), (1, 2), (2, 3), (3, 0))):
+        n = (dp[a] + dp[b]) / 2.0 - C
+        n = n / max(np.linalg.norm(n), 1e-9)
+        shifts.append(outer_edge_shift(_outer_profile(gray, dp[a], dp[b], n)))
+    shifts = np.array(shifts); tr = shifts > 0
+    if not tr.any():
+        return dp
+    if tr.sum() >= OUTER_FILL_MIN:
+        s = np.where(tr, shifts, float(np.median(shifts[tr])))
+    else:
+        s = shifts
+    q = _expand_quad_edges(dp, s)
+    if not quad_valid(q, w, h):
+        return dp
+    return q
+
+
 def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
     """放宽 epsilon 的阈值轮廓候选（只供插件在选中窗格缺候选时兜底，静态主路径不用）。"""
     bgr = np.asarray(gray_bgr)
@@ -322,4 +436,14 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
             if inside < 2 or inside_area < 0.5 * o["area"]:
                 keep.append(o)
         out = keep
+    # 2026-12-28 晚：外沿实测修正（默认开启）。旧静态 90 对默认路径：median 0.61→0.61、P95 6.51→1.64，
+    # 覆盖 405/420、合并 0/552 不变；只对「内沿落在玻璃/黑框交界」的候选有位移，其余原样。
+    if out:
+        gray_f = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        for o in out:
+            q = refine_outer_edges(gray_f, np.asarray(o["polygon"], float), w, h)
+            if q is not None:
+                o["polygon"] = q.tolist()
+                o["box"] = quad_bbox(q)
+                o["area"] = float(cv2.contourArea(q.astype(np.float32)))
     return out

@@ -63,8 +63,6 @@ _DEFAULT_ONNX = os.path.abspath(os.path.join(
     _HERE, "..", "eval", "wlab", "weights", "yolo26_dsE1280.onnx"))
 ONNX_PATH = os.environ.get("GLASS_ONNX", _DEFAULT_ONNX)
 ENGINE = os.environ.get("GLASS_ENGINE", "auto")  # auto | onnx | torch
-# 旧静态专用校准（默认关）：只有 glass_daylight 外框真值评测才开 GLASS_STATIC_CALIB=1；Unity/实机勿开。
-_STATIC_CALIB = os.environ.get("GLASS_STATIC_CALIB", "0") not in ("0", "", "false", "False")
 IMGSZ = int(os.environ.get("GLASS_IMGSZ", "640"))
 CONF = float(os.environ.get("GLASS_CONF", "0.01"))
 BOX_IOU_MIN = float(os.environ.get("GLASS_BOX_IOU", "0.3"))
@@ -397,17 +395,8 @@ def observe(left_bgr, meta):
                     best_v, best_c = v, c
             items.append({"polygon": q["polygon"], "box": bb,
                           "score": float(min(1.0, max(0.0, best_c)))})
-        if _STATIC_CALIB and items:
-            # 旧静态专用几何校准（GLASS_STATIC_CALIB=1）；Unity 上禁用（真值口径不同会变差）
-            try:
-                import static_calib
-                for it in items:
-                    p2 = static_calib.apply(it["polygon"])
-                    if qx.quad_valid(p2, w, h):
-                        it["polygon"] = p2.tolist()
-                        it["box"] = qx.quad_bbox(p2)
-            except Exception:
-                pass
+        # 2026-12-28 晚：旧 GLASS_STATIC_CALIB 可选校准已移除——新提取默认路径已 P95 1.64 px，
+        # 旧校准（按旧选集训练）叠加到新提取上反而变差（P95 6.82），不再需要。
         # 分数高的优先，最多 32 项
         items.sort(key=lambda it: -it["score"])
         items = items[:MAX_ITEMS]
