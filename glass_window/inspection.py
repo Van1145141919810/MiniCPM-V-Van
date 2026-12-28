@@ -277,9 +277,15 @@ def _rescue_selected(left_bgr, boxes, confs, prev_poly, items, hint_box=None):
       * 仍要求与上一帧形状残差 ≤8 px、不是已有候选的重复、来自真实阈值轮廓并经 YOLO 门控。
     找不到返回 None（不合成角点）。这样远处同形邻窗不会阻断救援、也抢不走最佳候选。
     """
-    try:
-        cands = qx.relaxed_quads(left_bgr, boxes, BOX_IOU_MIN)
-    except Exception:
+    # 2026-12-28 晚：选中轨本轮无形状一致候选时，除放宽阈值轮廓外再用「凸包后备」找非凸暗区
+    # （J1 124–138 目标格轮廓 5–9 顶点/非凸 → 默认候选池没有；凸包只在这里用，默认池不注入）
+    cands = []
+    for fn in (qx.relaxed_quads, qx.hull_quads):
+        try:
+            cands += fn(left_bgr, boxes, BOX_IOU_MIN)
+        except Exception:
+            pass
+    if not cands:
         return None
     best = None
     for c in cands:

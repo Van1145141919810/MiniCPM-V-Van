@@ -12,8 +12,6 @@ p90 6.9 px；少量失败来自斜视（corner view）或轮廓落在内圈。�
 """
 from __future__ import annotations
 
-import os
-
 import cv2
 import numpy as np
 
@@ -26,14 +24,6 @@ MARGIN = 7.0            # 角点距图边最少 px（与宿主 _check_quad 的 7
 MIN_EDGE = 12.0         # 最短边 px（WindowConfig.min_edge_px 默认）
 CLUSTER_IOU = 0.5       # 同一格候选的聚类阈值
 EXPAND_PX = 0.5         # 轮廓落在抗锯齿边内沿 → 沿中心径向外扩 0.5 px（2026-12-25 实验）
-# 2026-12-28 晚（J1 124–138 断检）：近四边形暗区的原始 approx 为 5–9 顶点或非凸时，
-# 取凸包再拟合 4 点四边形；四边形面积须与暗区面积基本一致（防把 L 形/合并格硬压成矩形）。
-HULL_EPS_FACTORS = (0.02, 0.03, 0.04, 0.05, 0.06)
-HULL_AREA_RATIO = (0.90, 1.15)
-# 默认关闭（实验）：开启后 J1 124–138 等非凸暗区可被找回，但会多出合并/重复候选，
-# 当前会扰动宿主选窗与编号（Unity composite 官方回放 25 行 DONE → 8 行 HOLD）。
-# 仅用于离线诊断/复现，勿在联调/实机开启。开启：GLASS_HULL_FALLBACK=1
-HULL_FALLBACK = os.environ.get("GLASS_HULL_FALLBACK", "0") not in ("0", "", "false", "False")
 
 
 def _quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
@@ -53,35 +43,6 @@ def _quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
     return out
 
 
-def _hull_quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
-    """2026-12-28 晚（J1 124–138 断检）：对「原始近似不是 4 点凸四边形」的暗区轮廓，
-    取凸包再拟合 4 点四边形（J1 目标格 t40–t81 为 5–9 顶点/非凸）。面积须与暗区基本一致。"""
-    out = []
-    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    for c in contours:
-        area = cv2.contourArea(c, oriented=True)
-        if abs(area) < MIN_AREA:
-            continue
-        q = cv2.approxPolyDP(c, EPS_FACTOR * cv2.arcLength(c, True), True)
-        if len(q) == 4 and cv2.isContourConvex(q):
-            continue                      # 常规路径已覆盖，不重复生成
-        hull = cv2.convexHull(c)
-        hp = cv2.arcLength(hull, True)
-        for eps in HULL_EPS_FACTORS:
-            qh = cv2.approxPolyDP(hull, eps * hp, True)
-            if len(qh) != 4 or not cv2.isContourConvex(qh):
-                continue
-            qh = qh.reshape(4, 2).astype(np.float32)
-            if np.min(qh) < MARGIN or np.any(qh >= [w - MARGIN, h - MARGIN]):
-                continue
-            qa = abs(float(cv2.contourArea(qh)))
-            if not (HULL_AREA_RATIO[0] * abs(area) <= qa <= HULL_AREA_RATIO[1] * abs(area)):
-                continue
-            out.append(qh)
-            break
-    return out
-
-
 def raw_quads_tagged(gray: np.ndarray) -> list:
     """多档阈值 + Canny 的全部 4 点凸四边形候选 → [(quad, tag), ...]。
 
@@ -93,13 +54,9 @@ def raw_quads_tagged(gray: np.ndarray) -> list:
     for t in THRESHOLDS:
         m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY_INV)[1]
         qs.extend((q, t) for q in _quads_from_mask(m, w, h))
-        if HULL_FALLBACK:
-            qs.extend((q, "h%d" % t) for q in _hull_quads_from_mask(m, w, h))
     for lo, hi in CANNY:
         m = cv2.Canny(gray, lo, hi)
         qs.extend((q, None) for q in _quads_from_mask(m, w, h))
-        if HULL_FALLBACK:
-            qs.extend((q, "hc") for q in _hull_quads_from_mask(m, w, h))
     return qs
 
 
@@ -170,7 +127,7 @@ def cluster_max_area(qs: list, thr: float = CLUSTER_IOU) -> list:
     return cluster_pick([(q, True) for q in qs], thr)
 
 
-def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU, return_tags: bool = False) -> list:
+def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU) -> list:
     """按 IoU≥thr 聚类（贪心）；每组**优先最低阈值层**（阈值最小的一档），该层内取面积最大；
     没有阈值成员时才用 Canny 成员（Canny 只补阈值看不到的窗）。
 
@@ -179,12 +136,8 @@ def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU, return_tags: bool = 
     t40 的面积 35960、误差 0.61 px 被丢掉。改为最低阈值层优先后，405 匹配窗中位 0.64、P95 6.51→3.6
     左右；再叠加下方外沿实测（refine_outer_edges）→ P95 1.64。
     """
-    # 常规候选完全按原算法聚类/选集（不回退静态基线）；凸包候选只在之后单独补充，
-    # 且已被任何常规选中框 IoU≥thr 覆盖的凸包候选直接丢弃（2026-12-28 晚）。
-    hull = [(q, k) for q, k in qs_tagged if isinstance(k, str) and k.startswith("h")]
-    reg = [(q, k) for q, k in qs_tagged if not (isinstance(k, str) and k.startswith("h"))]
     clusters = []
-    for q, k in reg:
+    for q, k in qs_tagged:
         placed = False
         for cl in clusters:
             if poly_iou(cl[0][0], q) >= thr:
@@ -195,35 +148,14 @@ def cluster_pick(qs_tagged: list, thr: float = CLUSTER_IOU, return_tags: bool = 
             clusters.append([(q, k)])
     picks = []
     for cl in clusters:
-        tk = [(q, k) for q, k in cl if k is not None and isinstance(k, (int, float))]
+        tk = [(q, k) for q, k in cl if k is not None]
         if tk:
             tmin = min(k for q, k in tk)
             cand = [q for q, k in tk if k == tmin]
         else:
             cand = [q for q, k in cl]
         picks.append(max(cand, key=lambda x: float(cv2.contourArea(np.asarray(x, np.float32)))))
-    flags = [False] * len(picks)
-    if hull:
-        hclusters = []
-        for q, k in hull:
-            if any(poly_iou(q, p) >= thr for p in picks):
-                continue
-            placed = False
-            for cl in hclusters:
-                if poly_iou(cl[0][0], q) >= thr:
-                    cl.append((q, k)); placed = True; break
-            if not placed:
-                hclusters.append([(q, k)])
-        for cl in hclusters:
-            ht = [(q, int(k[1:])) for q, k in cl if k[1:].isdigit()]
-            if ht:
-                hmax = max(k for q, k in ht)        # 凸包候选取最高阈值（更贴外沿；见 docs/12 §10）
-                cand = [q for q, k in ht if k == hmax]
-            else:
-                cand = [q for q, k in cl]
-            picks.append(max(cand, key=lambda x: float(cv2.contourArea(np.asarray(x, np.float32)))))
-            flags.append(True)
-    return list(zip(picks, flags)) if return_tags else picks
+    return picks
 
 
 def expand_radial(q, d: float = EXPAND_PX) -> np.ndarray:
@@ -331,6 +263,64 @@ OUTER_MIN_RISE = 15.0
 OUTER_CROSS_MAX = 6.2
 OUTER_FILL_MIN = 2
 _OUTER_DS = np.arange(-6.0, 15.0 + 1e-9, 0.25)
+
+# 救援专用凸包后备（2026-12-28 晚）：只供 inspection._rescue_selected 在选中轨本轮缺候选时调用，
+# **不进入默认候选池**（默认池里加入凸包候选会多出合并/重复框，扰动宿主选窗与编号）。
+# 对「原始 approx 不是 4 点凸四边形」的暗区轮廓取凸包再拟合 4 点四边形（J1 124–138 目标格 t40–t81
+# 为 5–9 顶点/非凸）。面积须与暗区基本相同（0.90–1.15×），防把 L 形/合并格硬压成矩形。
+HULL_EPS_FACTORS = (0.02, 0.03, 0.04, 0.05, 0.06)
+HULL_AREA_RATIO = (0.90, 1.15)
+
+
+def _hull_quads_from_mask(mask: np.ndarray, w: int, h: int) -> list:
+    out = []
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for c in contours:
+        area = cv2.contourArea(c, oriented=True)
+        if abs(area) < MIN_AREA:
+            continue
+        q = cv2.approxPolyDP(c, EPS_FACTOR * cv2.arcLength(c, True), True)
+        if len(q) == 4 and cv2.isContourConvex(q):
+            continue                       # 常规路径已覆盖，不重复生成
+        hull = cv2.convexHull(c)
+        hp = cv2.arcLength(hull, True)
+        for eps in HULL_EPS_FACTORS:
+            qh = cv2.approxPolyDP(hull, eps * hp, True)
+            if len(qh) != 4 or not cv2.isContourConvex(qh):
+                continue
+            qh = qh.reshape(4, 2).astype(np.float32)
+            if np.min(qh) < MARGIN or np.any(qh >= [w - MARGIN, h - MARGIN]):
+                continue
+            qa = abs(float(cv2.contourArea(qh)))
+            if not (HULL_AREA_RATIO[0] * abs(area) <= qa <= HULL_AREA_RATIO[1] * abs(area)):
+                continue
+            out.append(qh)
+            break
+    return out
+
+
+def hull_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
+    """救援专用候选：非凸/多顶点暗区轮廓 → 凸包拟合 4 点四边形（默认候选池不用）。
+    返回与 relaxed_quads 同结构 [dict(polygon, box, area, tag), ...]；仍受 YOLO 框门控。"""
+    bgr = np.asarray(gray_bgr)
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    out = []
+    for t in THRESHOLDS:
+        m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY_INV)[1]
+        for q in _hull_quads_from_mask(m, w, h):
+            qq = normalize_order(q)
+            if not quad_valid(qq, w, h):
+                continue
+            qq = expand_radial(qq, EXPAND_PX)
+            qq = complete_br(qq, h)
+            if not quad_valid(qq, w, h):
+                continue
+            bb = quad_bbox(qq)
+            if boxes is not None and not any(bbox_iou(bb, b) >= box_iou_min for b in boxes):
+                continue
+            out.append(dict(polygon=qq.tolist(), box=bb, area=float(cv2.contourArea(qq.astype(np.float32))), tag=t))
+    return out
 
 
 def _outer_profile(gray, p0, p1, n):
@@ -471,9 +461,9 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
         tagged, nl = prepare_tagged(gray, w, h)
     else:
         tagged, nl = prepared
-    picks = cluster_pick(nl, return_tags=True)
+    picks = cluster_pick(nl)
     out = []
-    for q, from_hull in picks:
+    for q in picks:
         q = expand_radial(q, EXPAND_PX)
         q = complete_br(q, h)
         if not quad_valid(q, w, h):
@@ -482,8 +472,7 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
         if boxes is not None:
             if not any(bbox_iou(bb, b) >= box_iou_min for b in boxes):
                 continue
-        out.append(dict(polygon=q.tolist(), box=bb, area=float(cv2.contourArea(q.astype(np.float32))),
-                        _hull=bool(from_hull)))
+        out.append(dict(polygon=q.tolist(), box=bb, area=float(cv2.contourArea(q.astype(np.float32)))))
 
     # 2026-12-25（端到端发现）：剔除「合并多格」的大四边形 —— 一个框里含 ≥2 个更小的候选
     #   否则宿主 session._reidentify 会看到「附近有多个候选」→ HOLD ambiguous_or_missing
@@ -497,8 +486,6 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
             for j, p in enumerate(out):
                 if i == j or p["area"] >= 0.8 * o["area"]:
                     continue
-                if p.get("_hull"):
-                    continue        # 凸包补充候选不参与「内部小格」计数（防误删真窗格，2026-12-28 晚）
                 if cv2.pointPolygonTest(np.asarray(o["polygon"], np.float32),
                                         (float(ctr[j][0]), float(ctr[j][1])), False) >= 0:
                     inside += 1
@@ -507,9 +494,7 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
             if inside < 2 or inside_area < 0.5 * o["area"]:
                 keep.append(o)
         out = keep
-    for o in out:
-        o.pop("_hull", None)
-    # 2026-12-28 晚：外沿实测修正（默认开启）。旧静态 90 对默认路径：median 0.61→0.65、P95 6.51→1.64，
+    # 2026-12-28 晚：外沿实测修正（默认开启）。旧静态 90 对默认路径：median 0.61→0.61、P95 6.51→1.64，
     # 覆盖 405/420、合并 0/552 不变；只对「内沿落在玻璃/黑框交界」的候选有位移，其余原样。
     if out:
         gray_f = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
