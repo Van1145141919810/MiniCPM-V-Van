@@ -107,6 +107,29 @@ def test_lsd_box_to_quad():
     print("  test_lsd_box_to_quad PASS (iou=%.3f)" % iou)
 
 
+def test_hint_supplement():
+    mod = _load_plugin()
+    img = np.full((540, 960), 200, np.uint8)
+    img[100:400, 300:460] = 30
+    img[100:400, 440:460] = 200
+    img[100:400, 460:620] = 30
+    g = cv2.GaussianBlur(img, (3, 3), 0).astype(np.float32)
+    box = [300.0, 100.0, 460.0, 400.0]
+    # 正常：唯一 YOLO 框 + 实测边线 → 补出一个 source="hint_box" 候选
+    hit = mod._hint_supplement(g, [box], [0.9], box, [], 960, 540)
+    assert hit is not None and hit.get("source") == "hint_box", hit
+    assert qx.poly_iou(hit["polygon"], [[300, 100], [460, 100], [460, 400], [300, 400]]) > 0.95
+    # 已有完整同格候选 → 不重复补
+    assert mod._hint_supplement(g, [box], [0.9], box,
+                                [{"polygon": [[300, 100], [460, 100], [460, 400], [300, 400]]}],
+                                960, 540) is None
+    # 竞争（第二个 YOLO 框也像目标）→ 不补
+    assert mod._hint_supplement(g, [box, [302.0, 100.0, 462.0, 400.0]], [0.9, 0.8], box, [], 960, 540) is None
+    # 提示框与 YOLO 框匹配弱 → 不补（J2 seq40 类反例）
+    assert mod._hint_supplement(g, [[360.0, 100.0, 520.0, 400.0]], [0.9], box, [], 960, 540) is None
+    print("  test_hint_supplement PASS")
+
+
 def test_observe_contract():
     mod = _load_plugin()
     mod.start(dict(v=1, task_id="t", attempt_id="a"))
@@ -153,5 +176,6 @@ if __name__ == "__main__":
     test_valid()
     test_lsd_refit_gate()
     test_lsd_box_to_quad()
+    test_hint_supplement()
     test_observe_contract()
     print("ALL PASS")

@@ -15,10 +15,12 @@ observe 的输入输出（按 2026-12-25 #46 约定）
   * left_bgr: HxWx3 uint8 BGR —— 本次的校正左图（960x540 默认，以 meta["size"] 为准）；
     坐标就是这张图的像素系（左上原点、向右 x、向下 y），不缩放/裁剪。
   * meta: 宿主字典（v, task_id, attempt_id, calib_id, seq, t_cap, size, four_corners,
-    selected_track_id 可选, …）—— 这里只读 size / four_corners / selected_track_id。
+    selected_track_id 可选, projected_box 可选, tracking_confidence 可选, …）—— 这里只读
+    size / four_corners / selected_track_id / projected_box。
   * 返回: [{"polygon": [[x0,y0],[x1,y1],[x2,y2],[x3,y3]],   # 左上、右上、右下、左下
             "boundary": "frame_outer", "track_id": "W001", "score": 0.83}, ...]
-    无有效窗 → []；出异常就抛（宿主会记 provider_error）。
+    无有效窗 → []；出异常就抛（宿主会记 provider_error）。hint-box 补出的候选额外带
+    "source": "hint_box"（仅该候选有，其他候选字段不变）。
 
 第一版做法（2026-12-25）
   1) 轮廓：多档亮度阈值 + Canny 的深色窗框/窗洞轮廓 → 4 点凸四边形（quad_extract.py）
@@ -67,6 +69,12 @@ IMGSZ = int(os.environ.get("GLASS_IMGSZ", "640"))
 CONF = float(os.environ.get("GLASS_CONF", "0.01"))
 BOX_IOU_MIN = float(os.environ.get("GLASS_BOX_IOU", "0.3"))
 MAX_ITEMS = 32
+# 2026-12-29 晚（文豪 #46 11:51Z 指示）：目标框引导补角的保守门控
+HINT_BOX_IOU_MIN = float(os.environ.get("GLASS_HINT_BOX_IOU", "0.75"))
+HINT_BOX_SECOND_MAX = float(os.environ.get("GLASS_HINT_BOX_SECOND", "0.60"))
+HINT_AREA_LO = float(os.environ.get("GLASS_HINT_AREA_LO", "0.80"))
+HINT_AREA_HI = float(os.environ.get("GLASS_HINT_AREA_HI", "1.35"))
+HINT_ITEM_OVERLAP_MAX = float(os.environ.get("GLASS_HINT_ITEM_IOU", "0.30"))
 TRACK_IOU = 0.3
 TRACK_KEEP_FRAMES = 60
 # 2026-12-28（文豪反馈）：同形邻窗防串格 / 短缺测检索门控
@@ -370,6 +378,49 @@ def detect_boxes(left_bgr):
     return boxes, confs
 
 
+def _hint_supplement(gray_f, boxes, confs, hint_box, items, w, h):
+    """用宿主 meta.projected_box（目标框）给缺失的选中格补一个 LSD 四角候选。
+
+    保守门控（文豪 2026-12-29 11:51Z）：缺提示/竞争/跨格/内外沿不确定时保留原流程；
+    只多一个 source="hint_box" 候选，不修改其他候选、不强绑编号。
+    """
+    if gray_f is None or not boxes:
+        return None
+    hb = [float(v) for v in hint_box]
+    ious = [qx.bbox_iou(hb, b) for b in boxes]
+    order = sorted(range(len(ious)), key=lambda i: ious[i], reverse=True)
+    bi = order[0]
+    if ious[bi] < HINT_BOX_IOU_MIN:
+        return None
+    second = ious[order[1]] if len(order) > 1 else 0.0
+    if second >= HINT_BOX_SECOND_MAX:          # 多个 YOLO 框都像目标 → 竞争，不补
+        return None
+    mbox = boxes[bi]
+    ba = (mbox[2] - mbox[0]) * (mbox[3] - mbox[1])
+    if ba <= 0.0:
+        return None
+    # 选中格已经有完整同格候选（面积/位置都像这一格）→ 不重复补
+    for it in items:
+        q = np.asarray(it["polygon"], float)
+        if qx.bbox_iou(qx.quad_bbox(q), mbox) >= 0.5:
+            qa = abs(float(cv2.contourArea(q.astype(np.float32))))
+            if 0.75 <= qa / ba <= 1.35:
+                return None
+    q2 = qx.lsd_box_to_quad(gray_f, mbox, w, h)
+    if q2 is None:                             # 没有实测四边线 → 保留缺测
+        return None
+    qa = abs(float(cv2.contourArea(q2.astype(np.float32))))
+    if not (HINT_AREA_LO * ba <= qa <= HINT_AREA_HI * ba):
+        return None
+    # 与现有候选跨格重叠 → 不补（避免把邻格/合并格塞进候选池）
+    for it in items:
+        if qx.poly_iou(q2, np.asarray(it["polygon"], float)) >= HINT_ITEM_OVERLAP_MAX:
+            return None
+    sc = float(confs[bi]) if bi < len(confs) else 0.0
+    return {"polygon": q2.tolist(), "box": qx.quad_bbox(q2),
+            "score": float(min(1.0, max(0.0, sc))), "source": "hint_box"}
+
+
 def observe(left_bgr, meta):
     """一张校正左图 → 候选四角列表。出任何异常都向上抛（宿主判 provider_error）。"""
     if not isinstance(left_bgr, np.ndarray) or left_bgr.dtype != np.uint8 \
@@ -402,7 +453,10 @@ def observe(left_bgr, meta):
             boxes, confs = detect_boxes(left_bgr)
             if need_prepared:
                 prepared = qx.prepare_tagged(cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY), w, h)
-        quads = qx.extract_quads(left_bgr, boxes, BOX_IOU_MIN, prepared=prepared)
+        hb_pre = meta.get("projected_box") if isinstance(meta, dict) else None
+        need_gray = qx.LSD_REFIT or hb_pre is not None
+        gray_f = cv2.cvtColor(left_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) if need_gray else None
+        quads = qx.extract_quads(left_bgr, boxes, BOX_IOU_MIN, prepared=prepared, gray_f=gray_f)
 
         # 每个四边形取「与它 bbox IoU 最大的 YOLO 框」的 conf 当 score
         items = []
@@ -442,6 +496,11 @@ def observe(left_bgr, meta):
                     items.append(rescued)
                     items.sort(key=lambda it: -it["score"])
                     items = items[:MAX_ITEMS]
+        # 2026-12-29 晚（文豪指示）：缺 selected_track_id 时用宿主 projected_box + 当前 YOLO 框补角
+        if hint_box is not None and gray_f is not None:
+            hit = _hint_supplement(gray_f, boxes, confs, hint_box, items, w, h)
+            if hit is not None:
+                items.append(hit)          # 不改已有候选顺序/几何；只多一个 source="hint_box"
         if items:
             ids = _assign_tracks([it["box"] for it in items], sel, frame)
             # 2026-12-28 晚（J3 15/47、J1 早段）：选中轨本轮有一个「形状残差≤6 且位置/尺度通过」的候选，
@@ -497,10 +556,13 @@ def observe(left_bgr, meta):
                 _commit_tracks(items, ids, frame)   # 全部校验通过后才更新轨迹/记忆
         out = []
         for it in items:
-            out.append({
+            rec = {
                 "polygon": [[round(float(x), 3), round(float(y), 3)] for x, y in it["polygon"]],
                 "boundary": "frame_outer",
                 "track_id": it["track_id"],
                 "score": round(it["score"], 4),
-            })
+            }
+            if it.get("source"):
+                rec["source"] = it["source"]
+            out.append(rec)
         return out

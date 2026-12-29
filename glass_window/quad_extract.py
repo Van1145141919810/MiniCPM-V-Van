@@ -417,15 +417,22 @@ def refine_outer_edges(gray, quad, w, h):
 # （不新增候选、不改默认候选池）；只有同时满足极性/覆盖/包含/面积比门控才替换。
 LSD_REFIT = os.environ.get("GLASS_LSD_REFIT", "1") not in ("0", "", "false", "False")
 _LSD_DET = None
+_LSD_LAST = {"ref": None, "segs": None}
 
 
 def _lsd_segs(gray_f):
     global _LSD_DET
     try:
+        # 2026-12-29 晚（文豪要求）：每帧复用 LSD 线段——同一个 gray_f 对象只检测一次，
+        # extract_quads 的多个候选 refit 与 hint-box 补角共用。
+        if _LSD_LAST["ref"] is gray_f and _LSD_LAST["segs"] is not None:
+            return _LSD_LAST["segs"]
         if _LSD_DET is None:
             _LSD_DET = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
         s = _LSD_DET.detect(gray_f.astype(np.uint8))[0]
-        return s.reshape(-1, 4) if s is not None else np.zeros((0, 4))
+        segs = s.reshape(-1, 4) if s is not None else np.zeros((0, 4))
+        _LSD_LAST["ref"] = gray_f; _LSD_LAST["segs"] = segs
+        return segs
     except Exception:
         return np.zeros((0, 4))
 
@@ -650,7 +657,7 @@ def prepare_tagged(gray: np.ndarray, w: int, h: int) -> tuple:
     return tagged, nl
 
 
-def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, prepared=None) -> list:
+def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, prepared=None, gray_f=None) -> list:
     """主入口：BGR 图 → 候选四边形列表（已排序、已校验）。
 
     boxes: 可选 YOLO 框 [[x1,y1,x2,y2], ...]（用于门控：四边形 bbox 与某框 IoU≥box_iou_min 才留）。
@@ -701,7 +708,8 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
     # 2026-12-28 晚：外沿实测修正（默认开启）。旧静态 90 对默认路径：median 0.61→0.61、P95 6.51→1.64，
     # 覆盖 405/420、合并 0/552 不变；只对「内沿落在玻璃/黑框交界」的候选有位移，其余原样。
     if out:
-        gray_f = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if gray_f is None:
+            gray_f = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         for o in out:
             q = refine_outer_edges(gray_f, np.asarray(o["polygon"], float), w, h)
             if q is not None:
