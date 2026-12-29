@@ -409,11 +409,13 @@ def refine_outer_edges(gray, quad, w, h):
     return q
 
 
-# ===== LSD 线段四边拟合（2026-12-29，J4 局部轮廓 → 完整同格四角；默认关闭，开关 GLASS_LSD_REFIT=1）=====
+# ===== LSD 线段四边拟合（2026-12-29，J4 局部轮廓 → 完整同格四角；最终方案：默认开启）=====
+# 2026-12-29 晚定案：默认执行保守 refit（门控：候选<支持框0.8×、拟合后0.9–1.6×框）；
+# 需要排障回退时设 GLASS_LSD_REFIT=0。静态 405/420、P95 1.64 与 Unity 回放 DONE 均不变。
 # 文豪 2026-12-29 反馈：在选中格只有局部轮廓时，用 LSD 长线段拟合四边并求交点；沿用同一组实体边界，
 # 右侧多竖线/内外沿有歧义时保留缺测。本函数只在「原候选是局部轮廓」时把候选扩展为完整四边形
 # （不新增候选、不改默认候选池）；只有同时满足极性/覆盖/包含/面积比门控才替换。
-LSD_REFIT = os.environ.get("GLASS_LSD_REFIT", "0") not in ("0", "", "false", "False")
+LSD_REFIT = os.environ.get("GLASS_LSD_REFIT", "1") not in ("0", "", "false", "False")
 _LSD_DET = None
 
 
@@ -706,7 +708,7 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
                 o["polygon"] = q.tolist()
                 o["box"] = quad_bbox(q)
                 o["area"] = float(cv2.contourArea(q.astype(np.float32)))
-        if LSD_REFIT:                     # 2026-12-29：J4 局部轮廓 → LSD 线段四边拟合（默认关）
+        if LSD_REFIT:                     # 2026-12-29：J4 局部轮廓 → LSD 线段四边拟合（最终默认开）
             for o in out:
                 # 收紧门控：仅当候选面积 < 支持框面积×0.8（明确是局部轮廓）才扩；整格候选保持原样。
                 allowed, box_area = lsd_refit_gate(o, boxes)
