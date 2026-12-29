@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""test_glass_window.py —— 自测：四角几何/排序规则 + inspection.observe 契约（venv_yolo 下跑）。
+"""test_glass_window.py —— 自测：四角几何/排序规则 + LSD 门控/hint 路径 + inspection.observe 契约（venv_yolo 下跑）。
 
     venv_yolo\\Scripts\\python.exe glass_window\\test_glass_window.py
 """
@@ -66,6 +66,47 @@ def test_valid():
     print("  test_valid PASS")
 
 
+def test_lsd_refit_gate():
+    box = [100.0, 100.0, 200.0, 300.0]          # 20000 px²
+    o = {"area": 5000.0, "box": [100.0, 100.0, 200.0, 300.0]}
+    # 入口：候选 < 支持框×0.8 才放行
+    ok, ba = qx.lsd_refit_gate(o, [box])
+    assert ok and abs(ba - 20000.0) < 1e-6, (ok, ba)
+    assert not qx.lsd_refit_gate({"area": 16000.0, "box": box}, [box])[0]   # =0.8×框 → 拒
+    assert not qx.lsd_refit_gate(o, [])[0]
+    assert not qx.lsd_refit_gate(o, None)[0]
+    # 支持框取 bbox IoU 最大者
+    ok2, ba2 = qx.lsd_refit_gate(o, [[500.0, 500.0, 600.0, 700.0], box])
+    assert ok2 and abs(ba2 - 20000.0) < 1e-6
+    # 出口：拟合结果须与支持框同尺度 0.9–1.6×
+    assert not qx.lsd_refit_gate(o, [box], 16000.0)[0]                    # 0.8× → 拒
+    assert qx.lsd_refit_gate(o, [box], 18000.0)[0]                        # 0.9× → 收
+    assert qx.lsd_refit_gate(o, [box], 30000.0)[0]                        # 1.5× → 收
+    assert not qx.lsd_refit_gate(o, [box], 34000.0)[0]                    # 1.7× → 拒
+    # 零面积框不参与
+    assert not qx.lsd_refit_gate({"area": 10.0, "box": box}, [[100.0, 100.0, 100.0, 300.0]])[0]
+    print("  test_lsd_refit_gate PASS")
+
+
+def test_lsd_box_to_quad():
+    # 合成窗格：左/右/上用“向内暗”的极性；底部亮（合成图只测选边/求交，不代表真实场景）
+    img = np.full((540, 960), 200, np.uint8)
+    img[100:400, 300:460] = 30
+    img[100:400, 440:460] = 200
+    img[100:400, 460:620] = 30
+    g = cv2.GaussianBlur(img, (3, 3), 0).astype(np.float32)
+    box = [300.0, 100.0, 460.0, 400.0]
+    q = qx.lsd_box_to_quad(g, box, 960, 540)
+    assert q is not None, q
+    assert qx.quad_valid(q, 960, 540), q
+    iou = qx.poly_iou(q, [[300, 100], [460, 100], [460, 400], [300, 400]])
+    assert iou > 0.95, iou
+    # 空白图找不到线 → None；非法框 → None
+    assert qx.lsd_box_to_quad(np.full((540, 960), 128, np.float32), box, 960, 540) is None
+    assert qx.lsd_box_to_quad(g, [300.0, 100.0, 300.0, 400.0], 960, 540) is None
+    print("  test_lsd_box_to_quad PASS (iou=%.3f)" % iou)
+
+
 def test_observe_contract():
     mod = _load_plugin()
     mod.start(dict(v=1, task_id="t", attempt_id="a"))
@@ -110,5 +151,7 @@ def test_observe_contract():
 if __name__ == "__main__":
     test_order()
     test_valid()
+    test_lsd_refit_gate()
+    test_lsd_box_to_quad()
     test_observe_contract()
     print("ALL PASS")

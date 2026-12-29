@@ -449,9 +449,12 @@ def _lsd_at_y(l, x):
     return -(l[0] * x + l[2]) / l[1] if abs(l[1]) > 1e-9 else None
 
 
-def _lsd_partial_to_quad(gray_f, Q):
+def _lsd_partial_to_quad(gray_f, Q, box=None):
     """由局部轮廓 Q 向外找同格实体边界的 LSD 长线段（左/右/上用梯度极性：向外变暗；
-    底部反光与窗框同灰，按 Q 下方最近横线+覆盖）；求交点得完整四边形。找不到返回 None。"""
+    底部反光与窗框同灰，按 Q 下方最近横线+覆盖）；求交点得完整四边形。找不到返回 None。
+
+    box: 可选支持框 [x0,y0,x1,y1]（YOLO 框/宿主 hint）。给了就按“离支持框四边最近”选线，
+    避免把 Q 底部内部的反光横线当成窗框底边（2026-12-29 晚）；不给则保持旧的“离 Q 最近”。"""
     Q = np.asarray(Q, float)
     qx0, qy0, qx1, qy1 = Q[:, 0].min(), Q[:, 1].min(), Q[:, 0].max(), Q[:, 1].max()
     xs = np.linspace(qx0, qx1, 9); ys = np.linspace(qy0, qy1, 9)
@@ -463,11 +466,19 @@ def _lsd_partial_to_quad(gray_f, Q):
         if not (qx0 - 90 <= mx <= qx1 + 90 and qy0 - 90 <= my <= qy1 + 90):
             continue
         ang = np.degrees(np.arctan2(yb - ya, xb - xa))
+        if box is not None:
+            # 2026-12-29 晚：只有「支持框引导」模式才做角度归一化（Q=框/宿主 hint；LSD 端点方向任意，
+            # 近水平线可能 ±167–180°）。自动 Q 路径保持旧的 abs(ang) 判定：否则新增的近水平内部反光线
+            # 会改变“离 Q 最近”的选线（实测 J4 seq22/26 退回局部、J1 seq38 掉出命中）。
+            ang = ((ang + 90.0) % 180.0) - 90.0
         if 72 <= abs(ang) <= 108 and L >= 45:
             V.append((_lsd_line(xa, ya, xb, yb), L))
         elif abs(ang) <= 18 and L >= 22:
             H.append((_lsd_line(xa, ya, xb, yb), L))
     VL = []; VR = []; HT = []; HB = []
+    bx0 = by0 = bx1 = by1 = None
+    if box is not None:
+        bx0, by0, bx1, by1 = [float(v) for v in box]
     for l, L in V:
         x = _lsd_at_x(l, ymid)
         if x is None or not (0 <= x < 960): continue
@@ -479,8 +490,11 @@ def _lsd_partial_to_quad(gray_f, Q):
         if not n: continue
         gl /= n; gr /= n
         if gl - gr > 15 and gl > 55:
-            if x <= qx0 + 4: VL.append((qx0 - x, l))
-            if x >= qx1 - 4: VR.append((x - qx1, l))
+            if bx0 is not None:
+                VL.append((abs(x - bx0), l)); VR.append((abs(x - bx1), l))
+            else:
+                if x <= qx0 + 4: VL.append((qx0 - x, l))
+                if x >= qx1 - 4: VR.append((x - qx1, l))
     for l, L in H:
         y = _lsd_at_y(l, xmid)
         if y is None or not (0 <= y < 540): continue
@@ -491,8 +505,12 @@ def _lsd_partial_to_quad(gray_f, Q):
             gt += _lsd_bil(gray_f, x, yy - 6); gb += _lsd_bil(gray_f, x, yy + 6); n += 1
         if not n: continue
         gt /= n; gb /= n
-        if y <= qy0 + 12 and gt - gb > 15 and gt > 60: HT.append((qy0 - y, l))
-        if y >= qy1 - 6 and gb > 55: HB.append((y - qy1, l))
+        if by0 is not None:
+            if gt - gb > 15 and gt > 60: HT.append((abs(y - by0), l))
+            if gb > 55: HB.append((abs(y - by1), l))
+        else:
+            if y <= qy0 + 12 and gt - gb > 15 and gt > 60: HT.append((qy0 - y, l))
+            if y >= qy1 - 6 and gb > 55: HB.append((y - qy1, l))
     if not (VL and VR and HT and HB):
         return None
     lL = min(VL, key=lambda t: t[0])[1]; lR = min(VR, key=lambda t: t[0])[1]
@@ -508,12 +526,12 @@ def _lsd_partial_to_quad(gray_f, Q):
     return quad
 
 
-def lsd_refit_quad(gray_f, quad, w, h):
+def lsd_refit_quad(gray_f, quad, w, h, box=None):
     """把局部轮廓候选扩展为完整同格四角；仅在明确是局部轮廓（面积比≥1.22 且 Q 被包含）
     且通过 quad_valid 时返回新四边形，否则 None。"""
     Q = np.asarray(quad, float)
     if Q.shape != (4, 2): return None
-    q2 = _lsd_partial_to_quad(gray_f, Q)
+    q2 = _lsd_partial_to_quad(gray_f, Q, box=box)
     if q2 is None: return None
     qa = abs(float(cv2.contourArea(Q.astype(np.float32))))
     q2a = abs(float(cv2.contourArea(q2.astype(np.float32))))
@@ -521,6 +539,27 @@ def lsd_refit_quad(gray_f, quad, w, h):
     inter = cv2.intersectConvexConvex(Q.astype(np.float32), q2.astype(np.float32))[0]
     if inter < 0.93 * qa: return None
     if not quad_valid(q2, w, h): return None
+    return q2
+
+
+# 2026-12-29 晚：宿主 hint-box（目标 YOLO 框/点击框）路径——框本身当种子 Q，按支持框四边选线 +
+# 角度归一化。离线 J4 种子实验 27/27 成功（IoU 中位 .94+）；未接入默认候选池，供后续宿主给 hint 时用。
+def lsd_box_to_quad(gray_f, box, w, h):
+    """由目标框（hint box）直接拟合该格完整四角。返回 quad 或 None（找不到/越界/面积异常）。"""
+    try:
+        x0, y0, x1, y1 = [float(v) for v in box]
+    except Exception:
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    Q = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
+    q2 = _lsd_partial_to_quad(gray_f, Q, box=box)
+    if q2 is None or not quad_valid(q2, w, h):
+        return None
+    ba = (x1 - x0) * (y1 - y0)
+    qa = abs(float(cv2.contourArea(q2.astype(np.float32))))
+    if not (0.5 * ba <= qa <= 2.0 * ba):
+        return None
     return q2
 
 
@@ -552,6 +591,22 @@ def lsd_refit_support_box(o, boxes):
     if (best[2] - best[0]) * (best[3] - best[1]) <= 0.0:
         return None
     return best
+
+
+def lsd_refit_gate(o, boxes, q2_area=None):
+    """LSD refit 门控（纯函数，便于单测）。返回 (allowed, box_area)。
+    q2_area=None：只查入口（候选面积 < 支持框×0.8）；q2_area 给定：再查出口（拟合结果与框同尺度 0.9–1.6×）。"""
+    sb = lsd_refit_support_box(o, boxes)
+    if sb is None:
+        return False, 0.0
+    ba = (sb[2] - sb[0]) * (sb[3] - sb[1])
+    if ba <= 0.0:
+        return False, 0.0
+    if float(o.get("area", 0.0)) >= LSD_REFIT_MAX_BOX_FRAC * ba:
+        return False, ba
+    if q2_area is not None and not (LSD_REFIT_BOX_SCALE_MIN * ba <= q2_area <= LSD_REFIT_BOX_SCALE_MAX * ba):
+        return False, ba
+    return True, ba
 
 
 def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
@@ -654,16 +709,13 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
         if LSD_REFIT:                     # 2026-12-29：J4 局部轮廓 → LSD 线段四边拟合（默认关）
             for o in out:
                 # 收紧门控：仅当候选面积 < 支持框面积×0.8（明确是局部轮廓）才扩；整格候选保持原样。
-                sb = lsd_refit_support_box(o, boxes)
-                if sb is None:
-                    continue
-                box_area = (sb[2] - sb[0]) * (sb[3] - sb[1])
-                if float(o["area"]) >= LSD_REFIT_MAX_BOX_FRAC * box_area:
+                allowed, box_area = lsd_refit_gate(o, boxes)
+                if not allowed:
                     continue
                 q2 = lsd_refit_quad(gray_f, np.asarray(o["polygon"], float), w, h)
                 if q2 is not None:
                     q2_area = float(cv2.contourArea(q2.astype(np.float32)))
-                    if not (LSD_REFIT_BOX_SCALE_MIN * box_area <= q2_area <= LSD_REFIT_BOX_SCALE_MAX * box_area):
+                    if not lsd_refit_gate(o, boxes, q2_area)[0]:
                         continue
                     o["polygon"] = q2.tolist()
                     o["box"] = quad_bbox(q2)
