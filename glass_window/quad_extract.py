@@ -12,6 +12,8 @@ p90 6.9 px；少量失败来自斜视（corner view）或轮廓落在内圈。�
 """
 from __future__ import annotations
 
+import os
+
 import cv2
 import numpy as np
 
@@ -407,6 +409,121 @@ def refine_outer_edges(gray, quad, w, h):
     return q
 
 
+# ===== LSD 线段四边拟合（2026-12-29，J4 局部轮廓 → 完整同格四角；默认关闭，开关 GLASS_LSD_REFIT=1）=====
+# 文豪 2026-12-29 反馈：在选中格只有局部轮廓时，用 LSD 长线段拟合四边并求交点；沿用同一组实体边界，
+# 右侧多竖线/内外沿有歧义时保留缺测。本函数只在「原候选是局部轮廓」时把候选扩展为完整四边形
+# （不新增候选、不改默认候选池）；只有同时满足极性/覆盖/包含/面积比门控才替换。
+LSD_REFIT = os.environ.get("GLASS_LSD_REFIT", "0") not in ("0", "", "false", "False")
+_LSD_DET = None
+
+
+def _lsd_segs(gray_f):
+    global _LSD_DET
+    try:
+        if _LSD_DET is None:
+            _LSD_DET = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+        s = _LSD_DET.detect(gray_f.astype(np.uint8))[0]
+        return s.reshape(-1, 4) if s is not None else np.zeros((0, 4))
+    except Exception:
+        return np.zeros((0, 4))
+
+
+def _lsd_bil(g, x, y):
+    h, w = g.shape
+    x = float(np.clip(x, 0, w - 1.001)); y = float(np.clip(y, 0, h - 1.001))
+    x0 = int(x); y0 = int(y); fx = x - x0; fy = y - y0
+    return float(g[y0, x0] * (1 - fx) * (1 - fy) + g[y0, x0 + 1] * fx * (1 - fy)
+                 + g[y0 + 1, x0] * (1 - fx) * fy + g[y0 + 1, x0 + 1] * fx * fy)
+
+
+def _lsd_line(xa, ya, xb, yb):
+    a = ya - yb; b = xb - xa; c = -(a * xa + b * ya); n = np.hypot(a, b)
+    return np.array([a / n, b / n, c / n])
+
+
+def _lsd_at_x(l, y):
+    return -(l[1] * y + l[2]) / l[0] if abs(l[0]) > 1e-9 else None
+
+
+def _lsd_at_y(l, x):
+    return -(l[0] * x + l[2]) / l[1] if abs(l[1]) > 1e-9 else None
+
+
+def _lsd_partial_to_quad(gray_f, Q):
+    """由局部轮廓 Q 向外找同格实体边界的 LSD 长线段（左/右/上用梯度极性：向外变暗；
+    底部反光与窗框同灰，按 Q 下方最近横线+覆盖）；求交点得完整四边形。找不到返回 None。"""
+    Q = np.asarray(Q, float)
+    qx0, qy0, qx1, qy1 = Q[:, 0].min(), Q[:, 1].min(), Q[:, 0].max(), Q[:, 1].max()
+    xs = np.linspace(qx0, qx1, 9); ys = np.linspace(qy0, qy1, 9)
+    xmid = (qx0 + qx1) / 2.0; ymid = (qy0 + qy1) / 2.0
+    segs = _lsd_segs(gray_f)
+    V = []; H = []
+    for xa, ya, xb, yb in segs:
+        L = float(np.hypot(xb - xa, yb - ya)); mx = (xa + xb) / 2.0; my = (ya + yb) / 2.0
+        if not (qx0 - 90 <= mx <= qx1 + 90 and qy0 - 90 <= my <= qy1 + 90):
+            continue
+        ang = np.degrees(np.arctan2(yb - ya, xb - xa))
+        if 72 <= abs(ang) <= 108 and L >= 45:
+            V.append((_lsd_line(xa, ya, xb, yb), L))
+        elif abs(ang) <= 18 and L >= 22:
+            H.append((_lsd_line(xa, ya, xb, yb), L))
+    VL = []; VR = []; HT = []; HB = []
+    for l, L in V:
+        x = _lsd_at_x(l, ymid)
+        if x is None or not (0 <= x < 960): continue
+        gl = gr = n = 0.0
+        for y in ys:
+            xx = _lsd_at_x(l, y)
+            if xx is None: continue
+            gl += _lsd_bil(gray_f, xx - 6, y); gr += _lsd_bil(gray_f, xx + 6, y); n += 1
+        if not n: continue
+        gl /= n; gr /= n
+        if gl - gr > 15 and gl > 55:
+            if x <= qx0 + 4: VL.append((qx0 - x, l))
+            if x >= qx1 - 4: VR.append((x - qx1, l))
+    for l, L in H:
+        y = _lsd_at_y(l, xmid)
+        if y is None or not (0 <= y < 540): continue
+        gt = gb = n = 0.0
+        for x in xs:
+            yy = _lsd_at_y(l, x)
+            if yy is None: continue
+            gt += _lsd_bil(gray_f, x, yy - 6); gb += _lsd_bil(gray_f, x, yy + 6); n += 1
+        if not n: continue
+        gt /= n; gb /= n
+        if y <= qy0 + 12 and gt - gb > 15 and gt > 60: HT.append((qy0 - y, l))
+        if y >= qy1 - 6 and gb > 55: HB.append((y - qy1, l))
+    if not (VL and VR and HT and HB):
+        return None
+    lL = min(VL, key=lambda t: t[0])[1]; lR = min(VR, key=lambda t: t[0])[1]
+    lT = min(HT, key=lambda t: t[0])[1]; lB = min(HB, key=lambda t: t[0])[1]
+    pts = []
+    for va, vb in ((lL, lT), (lR, lT), (lR, lB), (lL, lB)):
+        p = np.cross(va, vb)
+        if abs(p[2]) < 1e-9: return None
+        pts.append(p[:2] / p[2])
+    quad = np.array(pts, float)
+    if not np.isfinite(quad).all() or not cv2.isContourConvex(quad.astype(np.float32)):
+        return None
+    return quad
+
+
+def lsd_refit_quad(gray_f, quad, w, h):
+    """把局部轮廓候选扩展为完整同格四角；仅在明确是局部轮廓（面积比≥1.22 且 Q 被包含）
+    且通过 quad_valid 时返回新四边形，否则 None。"""
+    Q = np.asarray(quad, float)
+    if Q.shape != (4, 2): return None
+    q2 = _lsd_partial_to_quad(gray_f, Q)
+    if q2 is None: return None
+    qa = abs(float(cv2.contourArea(Q.astype(np.float32))))
+    q2a = abs(float(cv2.contourArea(q2.astype(np.float32))))
+    if qa < 1000 or not (1.22 * qa <= q2a <= 3.2 * qa): return None
+    inter = cv2.intersectConvexConvex(Q.astype(np.float32), q2.astype(np.float32))[0]
+    if inter < 0.93 * qa: return None
+    if not quad_valid(q2, w, h): return None
+    return q2
+
+
 def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
     """放宽 epsilon 的阈值轮廓候选（只供插件在选中窗格缺候选时兜底，静态主路径不用）。"""
     bgr = np.asarray(gray_bgr)
@@ -504,4 +621,11 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
                 o["polygon"] = q.tolist()
                 o["box"] = quad_bbox(q)
                 o["area"] = float(cv2.contourArea(q.astype(np.float32)))
+        if LSD_REFIT:                     # 2026-12-29：J4 局部轮廓 → LSD 线段四边拟合（默认关）
+            for o in out:
+                q2 = lsd_refit_quad(gray_f, np.asarray(o["polygon"], float), w, h)
+                if q2 is not None:
+                    o["polygon"] = q2.tolist()
+                    o["box"] = quad_bbox(q2)
+                    o["area"] = float(cv2.contourArea(q2.astype(np.float32)))
     return out
