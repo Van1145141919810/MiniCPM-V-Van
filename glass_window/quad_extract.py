@@ -524,6 +524,36 @@ def lsd_refit_quad(gray_f, quad, w, h):
     return q2
 
 
+# 2026-12-29 晚（收紧触发门控）：只有「候选明显小于支持它的 YOLO 框」才视为局部轮廓、才做 LSD 扩展。
+# 诊断：J4 四帧 Q/框 = 0.54–0.69（局部轮廓，该扩）；J1 seq2 Q/框 = 1.64 且 Q→truth IoU .954（本来就好的
+# 整格候选，不该被改坏 → 改后 IoU .499）。阈值 0.8 在两组之间留足余量；无框（boxes 为空/None）时保守跳过。
+LSD_REFIT_MAX_BOX_FRAC = float(os.environ.get("GLASS_LSD_REFIT_MAX_FRAC", "0.8"))
+# 2026-12-29 晚（第二步收紧）：拟合结果必须和支持框同一量级（J4 拟合后/框 = 1.06–1.17）。
+# J1 seq9 的 YOLO 框覆盖多格（29161 px²）而候选只有 10364，预门控通过但拟合结果 21342=0.73×框、
+# 指向邻格外沿（直接改坏目标候选 .950→.467，多出 W004）→ 这类“框与目标不是同一格”的情况保留缺测。
+# J1 seq2 若只看面积会拟合到 3.2×框（=跨格合并）→ 同样拒绝。下界 0.9 离 J4 最小 1.06 有余量；
+# 上界 1.6 与 _lsd_partial_to_quad 的 Q 面积比上限同向（保守），只接受“补成与框同尺度的一格”。
+LSD_REFIT_BOX_SCALE_MIN = float(os.environ.get("GLASS_LSD_REFIT_BOX_SCALE_MIN", "0.9"))
+LSD_REFIT_BOX_SCALE_MAX = float(os.environ.get("GLASS_LSD_REFIT_BOX_SCALE_MAX", "1.6"))
+
+
+def lsd_refit_support_box(o, boxes):
+    """返回与候选 bbox IoU 最大的支持框（面积>0），无则 None。"""
+    if not boxes:
+        return None
+    bb = o["box"]
+    best = None; best_iou = 0.0
+    for b in boxes:
+        iou = bbox_iou(bb, b)
+        if iou > best_iou:
+            best_iou = iou; best = b
+    if best is None or best_iou <= 0.0:
+        return None
+    if (best[2] - best[0]) * (best[3] - best[1]) <= 0.0:
+        return None
+    return best
+
+
 def relaxed_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3) -> list:
     """放宽 epsilon 的阈值轮廓候选（只供插件在选中窗格缺候选时兜底，静态主路径不用）。"""
     bgr = np.asarray(gray_bgr)
@@ -623,9 +653,19 @@ def extract_quads(gray_bgr: np.ndarray, boxes=None, box_iou_min: float = 0.3, pr
                 o["area"] = float(cv2.contourArea(q.astype(np.float32)))
         if LSD_REFIT:                     # 2026-12-29：J4 局部轮廓 → LSD 线段四边拟合（默认关）
             for o in out:
+                # 收紧门控：仅当候选面积 < 支持框面积×0.8（明确是局部轮廓）才扩；整格候选保持原样。
+                sb = lsd_refit_support_box(o, boxes)
+                if sb is None:
+                    continue
+                box_area = (sb[2] - sb[0]) * (sb[3] - sb[1])
+                if float(o["area"]) >= LSD_REFIT_MAX_BOX_FRAC * box_area:
+                    continue
                 q2 = lsd_refit_quad(gray_f, np.asarray(o["polygon"], float), w, h)
                 if q2 is not None:
+                    q2_area = float(cv2.contourArea(q2.astype(np.float32)))
+                    if not (LSD_REFIT_BOX_SCALE_MIN * box_area <= q2_area <= LSD_REFIT_BOX_SCALE_MAX * box_area):
+                        continue
                     o["polygon"] = q2.tolist()
                     o["box"] = quad_bbox(q2)
-                    o["area"] = float(cv2.contourArea(q2.astype(np.float32)))
+                    o["area"] = q2_area
     return out
