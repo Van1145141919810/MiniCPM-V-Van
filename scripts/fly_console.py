@@ -1453,6 +1453,13 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         if sender.revoked_reason in ("left_manual_or_check", "remote_exit"):
                             o_ctl["no_t"] = True
                         break
+                    if (sender is not None and not sender.p_sent
+                            and time.monotonic() - t_start > 3.0):
+                        # 按 O 后必须在 3 s 内拿到新帧有效目标；GCS 重启/帧号不前进/
+                        # 帧龄一直过旧时别让 O 空等 300 s。
+                        reason = ("O 后 3 s 内没有新帧确认目标（可能帧号未前进/帧龄过旧/跟踪无效）"
+                                  "；请重按 I 重新检测后再 O")
+                        break
                     if not live:
                         # 离线演示：每次迭代推进 1 帧（快速播放，方便看效果）
                         st["idx"] = (st["idx"] + 1) % len(offline_frames)

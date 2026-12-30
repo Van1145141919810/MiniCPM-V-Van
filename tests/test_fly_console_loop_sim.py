@@ -538,6 +538,49 @@ class LoopSimTest(unittest.TestCase):
         self.assertNotIn(" ", flight.sent)
         self.assertIn("已退出手动段", out)
 
+    def test_o_aborts_after_3s_if_no_new_frame_ever_confirms_target(self):
+        flight = SimFlight()
+        flight._scan("[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | J=正常降落")
+        keys = TimedKeys([(0.0, "i"), (0.8, "1"), (1.1, "o"), (4.8, "\x1b")])
+        frame = np.zeros((540, 960, 3), np.uint8)
+        lock = threading.Lock()
+
+        def fake_grab(live, offline_frames, idx):
+            # 始终返回同一帧号：min_seq 会拒绝它；O 应在 3 s 后放弃而不是空等
+            with lock:
+                seq = 1
+            return (frame.copy(), "sim seq=%d" % seq,
+                    {"seq": seq, "capture": 1.0, "age": 0.0,
+                     "stage": "MANUAL", "recv": time.monotonic()})
+
+        args = types.SimpleNamespace(
+            yolo_conf=0.20, merge_gap=0.15, stop_m=8.5, blind_push=0.0,
+            watchdog=True, auto_center=False, max_approach_s=300.0,
+            no_merge=False)
+        buf = io.StringIO()
+        err = []
+
+        def runner():
+            try:
+                fc.run_yolo_loop(args, True, True, flight, keys, SimYolo())
+            except Exception as exc:
+                err.append(exc)
+
+        with unittest.mock.patch.object(fc, "grab_frame_meta", side_effect=fake_grab), \
+                contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=runner, daemon=True)
+            th.start()
+            th.join(timeout=10.0)
+            if th.is_alive():
+                with keys.lock:
+                    keys.q.appendleft((0.0, "\x1b"))
+                th.join(timeout=3.0)
+        self.assertFalse(err, err)
+        self.assertFalse(th.is_alive(), "simulation did not exit")
+        out = buf.getvalue()
+        self.assertEqual(flight.sent, [])
+        self.assertIn("3 s 内没有新帧确认目标", out)
+
 
 if __name__ == "__main__":
     unittest.main()
