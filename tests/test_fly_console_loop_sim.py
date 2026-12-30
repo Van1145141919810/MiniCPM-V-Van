@@ -1,0 +1,271 @@
+# -*- coding: utf-8 -*-
+"""无硬件端到端模拟：I → 选号 → O(p+方向) → T 中断 → 停稳后 T → 宿主确认。"""
+import contextlib
+import io
+import sys
+import threading
+import time
+import types
+import unittest
+import unittest.mock
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src"))
+
+import fly_console as fc  # noqa: E402
+
+
+class TimedKeys(object):
+    """主循环和 O KeyPump 共用的按键队列（按绝对单调时钟放行）。"""
+
+    def __init__(self, events):
+        self.q = deque((t0, ch) for t0, ch in events)
+        self.lock = threading.Lock()
+        self.start = time.monotonic()
+
+    def get(self):
+        with self.lock:
+            if self.q and time.monotonic() >= self.start + self.q[0][0]:
+                return self.q.popleft()[1]
+        return None
+
+
+class SimYolo(object):
+    def detect(self, frame, conf=0.2, merge=True, merge_gap=0.15, topk=20,
+               imgsz=None, timeout=None):
+        if imgsz == 640:
+            h, w = frame.shape[:2]
+            boxes = [[w / 2 - 45, h / 2 - 45, w / 2 + 45, h / 2 + 45, 0.9]]
+        else:
+            boxes = [[430.0, 200.0, 530.0, 300.0, 0.9]]
+        return {"boxes": boxes, "ms": 5.0}
+
+
+class SimFlight(fc.Flight):
+    def __init__(self):
+        super().__init__(live=False)
+        self.sent = []
+        self.sent_t = []
+        self.sent_mono = []
+        self._plock = threading.Lock()
+
+    def alive(self):
+        return True
+
+    def send(self, ch):
+        now = time.time()
+        with self._plock:
+            self.sent.append(ch)
+            self.sent_t.append((now, ch))
+            self.sent_mono.append((time.monotonic(), ch))
+            # 模拟机载回显：p 后启用；空格后停发确认；t 后进入窗户流程
+            if ch.startswith("p"):
+                self.far_enabled_t = now
+            if ch == " ":
+                self.far_stopped_t = now
+            if ch == "t":
+                # 真实 drive 的即时接受行；window_flow_t 应由 _scan 解析 it 得到
+                self._scan("[gate] ★ T → 开始找窗，画面点选，SSH K 回车授权")
+
+    def send_text(self, s):
+        self.send(s)
+
+
+class SimFlightCheck(SimFlight):
+    """check（bench）模式：T 静默接受，不产生 [gate] ★ T → 或 [窗户] 阶段。"""
+
+    def send(self, ch):
+        if ch == "t":
+            now = time.time()
+            with self._plock:
+                self.sent.append(ch)
+                self.sent_t.append((now, ch))
+                self.sent_mono.append((time.monotonic(), ch))
+            return
+        super().send(ch)
+
+
+class LoopSimTest(unittest.TestCase):
+    def test_i_select_o_p_directions_t_interrupt_then_t_after_stop(self):
+        flight = SimFlight()
+        flight._scan("[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | J=正常降落")
+        self.assertTrue(flight.far_ready)
+
+        keys = TimedKeys([(0.0, "i"), (0.8, "1"), (1.1, "o"),
+                          (2.0, "t"), (2.7, "t"), (3.6, "\x1b")])
+        frame = np.zeros((540, 960, 3), np.uint8)
+        counter = {"n": 0}
+        lock = threading.Lock()
+
+        def fake_grab(live, offline_frames, idx):
+            with lock:
+                counter["n"] += 1
+                seq = counter["n"]
+            return (frame.copy(), "sim seq=%d" % seq,
+                    {"seq": seq, "capture": 1.0, "age": 0.0,
+                     "stage": "MANUAL", "recv": time.monotonic()})
+
+        args = types.SimpleNamespace(
+            yolo_conf=0.20, merge_gap=0.15, stop_m=8.5, blind_push=0.0,
+            watchdog=True, auto_center=False, max_approach_s=300.0,
+            no_merge=False)
+        buf = io.StringIO()
+        err = []
+
+        def runner():
+            try:
+                fc.run_yolo_loop(args, True, True, flight, keys, SimYolo())
+            except Exception as exc:          # 线程内异常带回主线程
+                err.append(exc)
+
+        with unittest.mock.patch.object(fc, "grab_frame_meta", side_effect=fake_grab), \
+                contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=runner, daemon=True)
+            th.start()
+            th.join(timeout=12.0)
+            if th.is_alive():
+                with keys.lock:
+                    keys.q.appendleft((0.0, "\x1b"))
+                th.join(timeout=3.0)
+        self.assertFalse(err, err)
+        self.assertFalse(th.is_alive(), "simulation did not exit")
+        out = buf.getvalue()
+
+        joined = "".join(flight.sent)
+        self.assertEqual(joined.count("p"), 1, joined)
+        self.assertNotIn("w", joined)
+        for bad in "wqerfWQERF":
+            self.assertNotIn(bad, joined)
+        # 自动方向只允许 , / .；p 只出现一次；t 只在停稳之后单发一次
+        auto = "".join(c for c in flight.sent if c in ",/.")
+        self.assertTrue(auto)
+        self.assertEqual(joined.count("t"), 1, flight.sent)
+        self.assertEqual(joined.count(" "), 1, flight.sent)
+        space_t = next(t for t, c in flight.sent_t if c == " ")
+        t_t = next(t for t, c in flight.sent_t if c == "t")
+        self.assertGreater(t_t, space_t)
+        last_dir_t = max(t for t, c in flight.sent_t if c in ",/.")
+        self.assertLess(last_dir_t, t_t)
+        self.assertIn("T 中断远距", out)
+        self.assertIn("宿主已进入窗户流程", out)
+
+    def test_l_is_forwarded_during_blocked_grab_and_no_old_direction_resumes(self):
+        flight = SimFlight()
+        flight._scan("[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | J=正常降落")
+        keys = TimedKeys([(0.0, "i"), (0.8, "1"), (1.1, "o"),
+                          (1.5, "L"), (2.9, "\x1b")])
+        frame = np.zeros((540, 960, 3), np.uint8)
+        counter = {"n": 0}
+        lock = threading.Lock()
+        slow = {"used": False, "done": 0.0}
+
+        def fake_grab(live, offline_frames, idx):
+            within = False
+            with lock:
+                counter["n"] += 1
+                seq = counter["n"]
+                if any(c.startswith("p") for c in flight.sent) and not slow["used"]:
+                    slow["used"] = True
+                    within = True
+            if within:
+                time.sleep(0.8)             # 模拟取图卡 0.8 s
+                slow["done"] = time.monotonic()
+            return (frame.copy(), "sim seq=%d" % seq,
+                    {"seq": seq, "capture": 1.0, "age": 0.0,
+                     "stage": "MANUAL", "recv": time.monotonic()})
+
+        args = types.SimpleNamespace(
+            yolo_conf=0.20, merge_gap=0.15, stop_m=8.5, blind_push=0.0,
+            watchdog=True, auto_center=False, max_approach_s=300.0,
+            no_merge=False)
+        buf = io.StringIO()
+        err = []
+
+        def runner():
+            try:
+                fc.run_yolo_loop(args, True, True, flight, keys, SimYolo())
+            except Exception as exc:
+                err.append(exc)
+
+        with unittest.mock.patch.object(fc, "grab_frame_meta", side_effect=fake_grab), \
+                contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=runner, daemon=True)
+            th.start()
+            th.join(timeout=12.0)
+            if th.is_alive():
+                with keys.lock:
+                    keys.q.appendleft((0.0, "\x1b"))
+                th.join(timeout=3.0)
+        self.assertFalse(err, err)
+        self.assertFalse(th.is_alive(), "simulation did not exit")
+        self.assertTrue(slow["used"])
+        l_time = next(t for t, c in flight.sent_mono if c == "l")
+        event_time = keys.start + 1.5
+        self.assertLess(l_time - event_time, 0.25,
+                        "L 在取图阻塞期间没有立即转发")
+        self.assertLess(l_time, slow["done"])
+        dir_after = [t for t, c in flight.sent_mono if c in ",/." and t > l_time]
+        self.assertEqual(dir_after, [], "接管后仍补发了旧方向")
+
+    def test_check_mode_t_is_sent_but_does_not_claim_drive_handoff(self):
+        flight = SimFlightCheck()
+        flight._scan("[仅联调] 不解锁，不发设定点。P 预览远距，T 找窗，M 取消，J 退出联调")
+        self.assertTrue(flight.far_ready)
+        self.assertTrue(flight.window_check_ok)
+        self.assertFalse(flight.manual_ok)
+        keys = TimedKeys([(0.0, "i"), (0.8, "1"), (1.1, "o"),
+                          (2.0, "t"), (2.7, "t"), (3.5, "\x1b")])
+        frame = np.zeros((540, 960, 3), np.uint8)
+        counter = {"n": 0}
+        lock = threading.Lock()
+
+        def fake_grab(live, offline_frames, idx):
+            with lock:
+                counter["n"] += 1
+                seq = counter["n"]
+            return (frame.copy(), "sim seq=%d" % seq,
+                    {"seq": seq, "capture": 1.0, "age": 0.0,
+                     "stage": "CHECK", "recv": time.monotonic()})
+
+        args = types.SimpleNamespace(
+            yolo_conf=0.20, merge_gap=0.15, stop_m=8.5, blind_push=0.0,
+            watchdog=True, auto_center=False, max_approach_s=300.0,
+            no_merge=False)
+        buf = io.StringIO()
+        err = []
+
+        def runner():
+            try:
+                fc.run_yolo_loop(args, True, True, flight, keys, SimYolo())
+            except Exception as exc:
+                err.append(exc)
+
+        with unittest.mock.patch.object(fc, "grab_frame_meta", side_effect=fake_grab), \
+                contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=runner, daemon=True)
+            th.start()
+            th.join(timeout=12.0)
+            if th.is_alive():
+                with keys.lock:
+                    keys.q.appendleft((0.0, "\x1b"))
+                th.join(timeout=3.0)
+        self.assertFalse(err, err)
+        self.assertFalse(th.is_alive(), "simulation did not exit")
+        out = buf.getvalue()
+        joined = "".join(flight.sent)
+        self.assertEqual(joined.count("p"), 1, flight.sent)
+        self.assertEqual(joined.count("t"), 1, flight.sent)
+        self.assertEqual(joined.count(" "), 1, flight.sent)
+        self.assertIn("check 模式：T 已发出", out)
+        self.assertIn("保留远距选择", out)
+        self.assertNotIn("宿主已进入窗户流程", out)
+        self.assertNotIn("w", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

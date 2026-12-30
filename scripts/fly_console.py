@@ -5,16 +5,16 @@
 ──────────────────────────────────────────────────────────────
   · 独占一个 SSH 会话跑飞行脚本（默认 source…; bash ~/fly.sh）
   · 本地键（自己消费、不转发；其余键**全部原样转发**给飞机）：
-        I      8091 取图 → YOLO(8098) 检测窗户候选
-        1-9    候选有效期内选候选（窗口外 / 已交接时透传）
+        I      8091 /raw.jpg 无叠框左图+帧号/帧龄 → YOLO(8098) 检测窗户候选
+        1-9    候选有效期内选候选（交接后只作 B 窗口备用选窗，绑定所见帧）
         B      合并开关
-        O      自动接近到观察位（手动段；默认 10 m ≈ 单窗宽 235 px；到点提示按 T 交接；
-               联调时由文豪的宿主调度 → 停用并行的 U/O；已交接或不在手动段时透传 —— 巡逻的 no 用）
-        U      环视巡逻（手动段，真飞）：原地 45° 一档转一圈，连拍 2 帧 YOLO，
-               找到“像窗户”的候选就停并出编号（2026-12-24 起；原来的「前进 4 m」已取消）
+        O      连续跟踪/远距接近（窗户手动段或 check 的 [仅联调] 分支；默认按 8.5 m
+               估算观察位；到点停发+空格，停稳后按 T 交接；新协议 p+ , / .，约 20 Hz）
+        U      旧环视巡逻（窗户模式已停用，以免补发 Q/E）；仅旧非窗户手动段保留
         N / [  离线换帧（仅离线演练；--live 时透传）；P 已空出给飞机/文豪
         Esc    退出控制台（不发给飞机）
-        T      转发 t + 清候选 + 置 handoff（之后数字键透传给飞机）
+        T      先停远距、发一次空格并等停稳回显，再单独发 t；等宿主回报进入
+               窗户流程后才清远距候选/锁定（等待期间停远距移动，失败可重试）
         G      转发 g + 清候选 + 置 handoff
         V      原样透传 → 飞机「手动段重设巡逻 A」（#35；仅真飞时有效）
   · 候选/锁定框写进 advice.json，gcs_gate 读它画到 8091 画面上
@@ -27,8 +27,11 @@
     python scripts\\fly_console.py --live --allow-move   # 真的动（默认不允许，必须显式开）
 
 安全
-  · 默认 dry-run：O 只打印、U 不执行（环视只在 --live --allow-move 注入）
-  · 只在 stage=manual（手动段）才允许注入 U/O；其它阶段（auto / commit / patrol）不执行
+  · 默认 dry-run：O 只跟踪/显示，不发任何控制键
+  · 远距只在 drive「[窗户] 手动 WASD/RF/QE」或 check「[仅联调]」后启用；
+    文本确认阶段保留 FLY 大写，进入快捷键模式才归一化
+  · O 用 p 一次 + ,/./ 约 20 Hz；不发 W/QE/RF；观测龄 >0.45 s、发送断档 >=0.3 s、
+    失锁/坏框/手动段退出立即停发且不自动恢复
   · 任何异常 → 停发 + 打印，绝不吞掉后继续发
 """
 from __future__ import annotations
@@ -58,6 +61,7 @@ from mcpv.yolo_finder import (YoloFinder, CandidateList, TargetTracker,
                               F_PX, WIN_M, DOT_D_M)  # noqa: E402
 from mcpv.tracker_adv import AdvTracker      # noqa: E402  KF + ByteTrack 两段关联
 from far_tracker import FarTracker, FlowTracker      # noqa: E402  KLT 光流兜底 + KF
+from far_protocol import FarSender                  # noqa: E402  p + ,/., 发送门控
 
 # ══════════════════════════════════════════════════════════════════
 # 新窗户无窗口地面端（window_gcs_far.py）的控制文件
@@ -106,6 +110,8 @@ def _toggle_newview():
 
 def _try_pane_click(k):
     """交接后数字键：若新 host 在 SELECT 且有近端窗格，写点击请求（窗格中心）。
+    请求必须绑定操作员当时看到的那帧序号 + 窗格布局；GCS 若发现画面已更新就
+    拒绝并提示重选（避免联排窗重排/重分割时点到邻格）。
     返回 True=已当作选窗处理（不再透传给飞机）；False=照旧透传（如旧红点选点）。"""
     view_p, click_p, state_p = _newview_paths()
     try:
@@ -123,13 +129,20 @@ def _try_pane_click(k):
         cnt = int(s.get("panes", 0))
         if cnt <= 0:
             return False
+        seq = s.get("seq")
+        sig = s.get("panes_sig")
+        if seq is None or not sig:
+            print("\n▌ 数字选窗：地面端状态没有帧号/窗格签名（旧版 GCS？）—— 请用 B 窗口鼠标点选，"
+                  "或更新 window_gcs_far.py 后重试", flush=True)
+            return True
         if n < 1 or n > cnt:
             print("\n▌ 近端窗格没有 #%d（当前 %d 个；看网页画面里的金色框编号）" % (n, cnt), flush=True)
             return True
         with open(click_p, "w", encoding="utf-8") as f:
-            json.dump({"pane": n, "t": time.time()}, f)
-        print("\n▌ 已选近端窗格 #%d（等价点击窗格中心）→ 等 READY 后按 K，再 1.5 秒内回车确认"
-              % n, flush=True)
+            json.dump({"pane": n, "seq": int(seq), "panes": cnt, "panes_sig": sig,
+                       "t": time.time()}, f)
+        print("\n▌ 已请求近端窗格 #%d（绑定显示帧 seq=%s，窗格 %d 个）→ 等 READY 后按 K，"
+              "再 1.5 秒内回车确认" % (n, seq, cnt), flush=True)
         return True
     except Exception:
         return False
@@ -137,11 +150,14 @@ def _try_pane_click(k):
 
 SSH_KEY = str(Path.home() / ".ssh" / "dsh_drone")
 DRONE = "visbot@192.168.2.20"
-SNAP_RAW = "http://127.0.0.1:8091/snapshot.jpg?src=raw&w=0&q=90"
+SNAP_RAW = "http://127.0.0.1:8091/raw.jpg?q=95"
+OBS_TIMEOUT_S = 1.2
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")   # #36 起飞机终端会用 ANSI 擦行/上移/清屏
 
 # ── 按键注入参数（跟文豪的手动段对齐；改这里）──────────────────────
-TELEOP_XY_SPEED = 1.6      # m/s，档案 演示优化.conf 里的值
+# 旧的手动/巡逻估算值（--legacy 用）；窗户远距新协议的实际合速度以机载
+# TELEOP_XY_SPEED（示例 0.4 m/s）为准，由 Flight 从远端日志解析，不能拿这个 1.6 推算位移。
+TELEOP_XY_SPEED = 1.6
 TELEOP_Z_SPEED = 0.6       # m/s
 TELEOP_YAW_RATE = 0.3      # rad/s = 17.2 °/s
 DEADMAN = 0.3              # s，松键后速度归零
@@ -192,37 +208,6 @@ def _roi_for_box(img_shape, box, margin=2.2, min_half_w=140.0, min_half_h=110.0)
     return xa, ya, xb, yb
 
 
-def _auto_center_step(ex, ey, w, h, wpx, mode):
-    """O 的自动对准决策（仅 --auto-center 且真飞注入时用）。
-
-    远端手动段每批只认最后一个移动键（W/A/S/D/R/F/Q/E 不能同时按），所以采用
-    “分时”：对准时只发 Q/E（水平转向）或 R/F（升降），对好后再发 W 前进；
-    前进中偏离超过触发阈值 → 回到对准（暂停 W）。
-    返回 (key, 持续秒数, 新 mode)。target 在右(ex>0) → E；在左 → Q；
-    target 在上(ey<0) → R(升)；在下 → F(降)。
-    """
-    dx, dy = 0.06 * w, 0.06 * h        # 中心死区
-    tx, ty = 0.12 * w, 0.12 * h        # 前进中触发重新对准的阈值
-    if mode == "approach":
-        if abs(ex) > tx or abs(ey) > ty:
-            mode = "center"
-    else:
-        if abs(ex) <= dx and abs(ey) <= dy:
-            mode = "approach"
-    if mode == "center":
-        if abs(ex) > dx:
-            key = "e" if ex > 0 else "q"
-            rate = F_PX * TELEOP_YAW_RATE            # px/s（1920 宽）
-            dur = max(0.05, min(0.12, abs(ex) / max(1.0, rate) * 0.5))
-            return key, dur, mode
-        if abs(ey) > dy:
-            key = "r" if ey < 0 else "f"
-            rate = max(8.0, TELEOP_Z_SPEED * max(1.0, wpx) / max(0.1, WIN_M))  # px/s
-            dur = max(0.10, min(0.30, abs(ey) / rate * 0.5))
-            return key, dur, mode
-        mode = "approach"
-    return "w", 0.0, mode
-
 # 一步的动作量限幅
 MAX_FWD_M = 4.0
 FWD_STEP_M = 4.0            # 旧 --legacy 控制台的“前进 4 m”（默认 YOLO 路径的 U 已改为环视，不用它）
@@ -231,12 +216,12 @@ MAX_YAW_DEG = 25.0
 
 # ── YOLO_LOOP_V1 ── 新交互的阈值
 #   交接观察位：**单窗宽像素**（不依赖测距）。2026-12-25 按文豪 #46 新流程：
-#   手动交接区间 7–10 m（2026-12-30 按要求观察位改 10 m）、停靠目标 4 m；到观察位按 T 交接，
-#   之后他用同帧右目+位姿复核；窗宽估算只用于手动调试“到观察位就停”，
-#   不代替双目有效命中、不触发自动前飞。联调时由他的宿主调度 → 停用并行的 U/O。
-#   10 m 对应：f(1566.1) × 1.5 m ÷ 10 m ≈ 235 px。可用 --stop-m 现场调。
-STOP_WIN_PX = 235          # 兜底值；运行时按 --stop-m 重算
-MAX_APPROACH_S = 20.0      # 自动接近最长 20 s（1.6 m/s ≈ 32 m 上限）
+#   手动交接区间 7–10 m；2026-12-30 文豪建议先按 **8.5 m** 停稳回放验证，停靠目标 4 m。
+#   到观察位停发+空格，停稳后按 T 交接；之后他用同帧右目+位姿复核。
+#   窗宽估算只用于“到观察位就停发”，不代替双目测距，也不触发自动前飞/盲走。
+#   8.5 m 对应：f(1566.1) × 1.5 m ÷ 8.5 m ≈ 276 px（仅对单窗 1.5 m 的粗估）。
+STOP_WIN_PX = 276          # 兜底值（8.5 m）；运行时按 --stop-m 重算
+MAX_APPROACH_S = 300.0     # 与机载 WINDOW_TASK_TIMEOUT 统一：O 最长 300 s（纯查看也一样）
 
 # ── 环视巡逻（U）── 2026-12-24：U 改成“原地转一圈找窗”（原来的前进 4 m 取消）
 SWEEP_STEP_DEG = 45.0      # 每档右转角度（水平 FOV 62.6°，45° 一档有重叠）
@@ -250,12 +235,19 @@ SWEEP_MIN_W_PX = 24        # “像窗户”的最小单窗宽（px，≈100 m �
 # 键盘（Windows 原生，不依赖 termios）
 # ══════════════════════════════════════════════════════════════════
 class Keys(object):
+    """Windows 控制台键盘。
+
+    这里**保留大小写原样**返回；本地热键用一份 .lower() 副本判断，转发给远端
+    时再按阶段决定是否归一化。文豪的 drive 在起飞确认处严格比较 "FLY"，不能
+    在地面就把大写 FLY 改成小写。Shift+数字（!@#...）也必须保持原符号。
+    """
+
     def __init__(self):
         import msvcrt
         self.m = msvcrt
 
     def get(self):
-        """返回一个字符（小写），没有则 None。"""
+        """返回一个原始字符（保留大小写），没有则 None。"""
         if not self.m.kbhit():
             return None
         ch = self.m.getch()
@@ -266,9 +258,64 @@ class Keys(object):
         if ch in (b"\r", b"\n"):
             return "\r"
         try:
-            return ch.decode("ascii", "ignore").lower()
+            return ch.decode("ascii", "ignore")
         except Exception:
             return None
+
+
+def _outgoing_char(k, shortcut_mode):
+    """转发给远端的字符副本。
+
+    文本确认/起飞提示阶段保留原始大小写（FLY 必须大写）；只有已经进入机载
+    快捷键模式（手动段 / 窗户 check / 已交接）才把字母归一化为小写。本地热键
+    始终用单独的 .lower() 副本判断，不改这里返回的原字符。
+    """
+    if k and shortcut_mode and len(k) == 1 and k.isascii() and k.isalpha():
+        return k.lower()
+    return k
+
+
+class KeyPump(object):
+    """O 期间的独立读键线程：取图/推理/等待都不阻塞接管输入。"""
+
+    def __init__(self, keys, on_key, poll=0.005):
+        self.keys = keys
+        self.on_key = on_key
+        self.poll = poll
+        self._stop = threading.Event()
+        self._event = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if self.thread is not None:
+            return
+        self._stop.clear()
+        self._event.set()
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="o-keys")
+        self.thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._event.clear()
+
+    def join(self, timeout=0.25):
+        th = self.thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=timeout)
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                k = self.keys.get()
+            except Exception:
+                k = None
+            if k:
+                try:
+                    self.on_key(k)
+                except Exception as exc:
+                    print("\n▌ O 按键处理异常（已忽略）: %r" % (exc,), flush=True)
+                continue
+            self._event.wait(self.poll)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -410,6 +457,7 @@ class Flight(object):
             "source ~/ros_ws/devel/setup.bash; bash ~/fly.sh")
         self.p = None
         self._stop = False
+        self._wlock = threading.RLock()
         # ── 阶段跟踪（只根据远端输出判断，绝不猜）──────────────────
         #   pre     : 还没进手动段（fly.sh 的 yes 确认、preflight 的 c、arm 的重试都在这里）
         #   manual  : 手动段 —— **只有这个阶段才允许注入按键**
@@ -419,6 +467,38 @@ class Flight(object):
         self.stage = "pre"
         self.manual_ok = False
         self.commit_ok = False
+        # 窗户新流程（PR #47 6732663a）单独识别的回显：
+        #   window_manual_ok : 看过 "[窗户] 手动 ..."（drive 手动段）
+        #   window_check_ok  : 看过 "[仅联调]"（独立 check 入口；没有手动段回显）
+        #   window_flow_t    : 最近一次进入 "[窗户] PATROL/SELECT/..." 阶段的时间
+        self.window_manual_ok = False
+        self.window_check_ok = False
+        self.window_mode = False          # 本进程是窗户模式（drive 或 check），直到退出
+        self.window_stage = ""
+        self.window_stage_t = 0.0
+        self.window_flow_t = 0.0
+        self.far_enabled_t = 0.0
+        self.far_stopped_t = 0.0
+        # 机载实际远距合速度（示例 0.4 m/s）；旧控制台常量 1.6 不能用来推算位移
+        self.teleop_xy_speed = 0.4
+        self.window_task_timeout = 300.0
+
+    def alive(self):
+        if not self.live:
+            return True
+        return self.p is None or self.p.poll() is None
+
+    @property
+    def far_ready(self):
+        """当前是否允许发 p+方向：窗户手动段，或 check 的 [仅联调] 分支。"""
+        return bool((self.window_manual_ok or self.window_check_ok) and self.alive())
+
+    @property
+    def shortcut_mode(self):
+        """已进入机载快捷键模式（字母可小写化）；文本确认阶段保持原样。"""
+        return bool(self.manual_ok or self.window_check_ok
+                    or self.window_stage in ("PATROL", "SELECT", "OBSERVE", "READY",
+                                             "PENDING", "APPROACH", "DOCKED", "HOLD"))
 
     def start(self):
         if not self.live:
@@ -442,22 +522,87 @@ class Flight(object):
 
         2026-11-24 教训：必须在**[gate]** 行里认，否则 bash 报错把命令原文回显出来时
         （里面正好含"段 manual"）会造成误判。真实的状态行都带 [gate]。"""
-        # 2026-12-30：新 host 窗户模式的手动段日志以 "[窗户] 手动 ..." 开头（不是 [gate]），
-        # 旧控制台必须同样识别，否则 I/U/O 会以为还不在手动段而不注入。
+        now = time.time()
+        # 机载手动段会打印「合速度 ≤0.4 m/s，P 或直接 T 起共 300s」；只用于显示/看门狗。
+        mspd = re.search(r"合速度\s*[^0-9]{0,4}([0-9]+(?:\.[0-9]+)?)\s*m/s", s)
+        if mspd:
+            try:
+                self.teleop_xy_speed = max(0.05, float(mspd.group(1)))
+            except ValueError:
+                pass
+
+        # 窗户新流程的专属回显：drive 是 "[窗户] 手动 ..."；check 是 "[仅联调]"。
+        if ("结束仅联调" in s) or ("视觉源或局部定位失效" in s):
+            self.window_check_ok = False
+        if "[仅联调]" in s:
+            self.window_check_ok = True
+            self.window_mode = True
+            if "远距 start" in s:
+                self.far_enabled_t = now
+            if ("远距 stop" in s) or ("远距 timeout" in s):
+                self.far_stopped_t = now
+        if "[窗户]" in s:
+            self.window_mode = True
+            if "远距已启用" in s:
+                self.far_enabled_t = now
+            if ("远距已停发" in s) or ("远距已停" in s):
+                self.far_stopped_t = now
+            # 精确匹配手动段标题；不能把启动提示
+            # "[窗户] T 搜索，点选后 SSH 按 K 并回车，M / 移动键回手动" 误当手动段。
+            if re.search(r"\[窗户\]\s*手动(?:\s|$)", s):
+                self.window_manual_ok = True
+                self.window_stage = "MANUAL"
+                self.window_stage_t = now
+                self.stage, self.manual_ok, self.commit_ok = "manual", True, False
+            else:
+                mstage = re.search(
+                    r"\[窗户\]\s+(PATROL|BRAKE|SELECT|OBSERVE|READY|PENDING|APPROACH|DOCKED|HOLD|MANUAL)\b",
+                    s)
+                if mstage:
+                    stg = mstage.group(1)
+                    self.window_stage = stg
+                    self.window_stage_t = now
+                    if stg != "MANUAL":
+                        self.window_manual_ok = False
+                        self.manual_ok = False
+                        self.window_flow_t = now
+                    else:
+                        self.window_manual_ok = True
+                        self.manual_ok = True
+                elif self.window_stage in ("PATROL", "SELECT", "OBSERVE", "READY",
+                                           "PENDING", "APPROACH", "DOCKED", "HOLD"):
+                    # 进入窗户流程后，即使再打印 "[窗户] 远距..." 也保持非手动段判定。
+                    pass
+
         if "[gate]" not in s and "[窗户]" not in s:
             return
         old = self.stage
-        if ("段 manual" in s) or ("── 手动段" in s) or ("★ 手动段:" in s) or ("[窗户]" in s and "手动" in s):
+        if "[gate]" in s and (
+                ("段 manual" in s) or ("── 手动段" in s) or ("★ 手动段:" in s)):
             self.stage, self.manual_ok, self.commit_ok = "manual", True, False
-        elif ("按 **Y** 冲刺" in s) or ("按 G 冲刺" in s) or ("按 G " in s and "冲刺" in s):
+        elif "[gate]" in s and (
+                ("按 **Y** 冲刺" in s) or ("按 G 冲刺" in s)
+                or ("按 G " in s and "冲刺" in s)):
             self.stage, self.manual_ok, self.commit_ok = "commit", False, True
-        elif ("段 patrol" in s):
+            self.window_manual_ok = False
+        elif "[gate]" in s and ("段 patrol" in s):
             # 巡逻段（patrol_transit / patrol_scan / patrol_review）—— 不是手动段，U/O 不该注入
             self.stage, self.manual_ok, self.commit_ok = "patrol", False, False
-        elif ("★ T →" in s) or ("段 wait" in s) or ("段 align" in s) or \
+            self.window_manual_ok = False
+        elif "[gate]" in s and (
+                ("★ T →" in s) or ("段 wait" in s) or ("段 align" in s) or
                 ("段 dash" in s) or ("段 brake" in s) or ("段 hold" in s) or \
-                ("→ 冲刺" in s) or ("刹停" in s) or ("自动降落" in s) or ("AUTO.LAND" in s):
+                ("→ 冲刺" in s) or ("刹停" in s) or ("自动降落" in s) or ("AUTO.LAND" in s)):
             self.stage, self.manual_ok, self.commit_ok = "auto", False, False
+            self.window_manual_ok = False
+            if "★ T →" in s:
+                # 宿主接受 T 的即时回显（drive 的 WindowStep 阶段行稍后才到）；
+                # 控制台用它确认“已接管”，随后仍会看到 [窗户] PATROL/SELECT。
+                self.window_flow_t = now
+        if "[gate]" in s and ("这一次放弃" in s or "放弃:" in s or "回手动段" in s):
+            # 任务放弃/回手动：旧远距授权立即失效；下一次 [窗户] 手动 行会重新置位。
+            self.window_manual_ok = False
+            self.manual_ok = False
         if self.stage != old:
             print("▌ [阶段] %s → %s" % (old, self.stage), flush=True)
 
@@ -476,12 +621,23 @@ class Flight(object):
             print(s, flush=True)
 
     def send(self, ch):
-        if self.p and self.p.poll() is None:
-            try:
-                self.p.stdin.write(ch)
-                self.p.stdin.flush()
-            except Exception as e:
-                print("[console] 注入失败: %s" % e, flush=True)
+        if not ch:
+            return
+        with self._wlock:
+            if self.p and self.p.poll() is None:
+                try:
+                    self.p.stdin.write(ch)
+                    self.p.stdin.flush()
+                except Exception as e:
+                    print("[console] 注入失败: %s" % e, flush=True)
+
+    def send_text(self, s):
+        """只允许半角可打印 ASCII（远距协议 p/,/./ 与空格）；不带回车。"""
+        if not s:
+            return
+        if any(not (0x20 <= ord(c) <= 0x7E) for c in s):
+            raise ValueError("远距协议只允许半角 ASCII")
+        self.send(s)
 
     def burst(self, key, seconds, hz=HZ, keypoll=None):
         """按住 key 共 seconds 秒（发 hz 次/秒），再停 DEADMAN 让它归零。
@@ -506,6 +662,8 @@ class Flight(object):
 
     def close(self):
         self._stop = True
+        self.window_manual_ok = False
+        self.window_check_ok = False
         try:
             if self.p and self.p.poll() is None:
                 self.p.terminate()
@@ -517,19 +675,61 @@ class Flight(object):
 # 主循环
 # ══════════════════════════════════════════════════════════════════
 def grab_frame(live, offline_frames, idx):
+    img, tag, _meta = grab_frame_meta(live, offline_frames, idx)
+    return img, tag
+
+
+def grab_frame_meta(live, offline_frames, idx):
+    """取一帧并返回 (bgr, tag, meta)。
+
+    live 时从 8091 的 /raw.jpg 取**无叠框的校正左图**（不再使用 /snapshot.jpg，
+    避免 YOLO/KLT 跟到自己画的框），同时读取原始帧号、采集时间和帧龄：
+      meta = {"seq": int, "capture": float|None, "age": float, "stage": str, "recv": mono}
+    """
     if not live:
         k, f = offline_frames[idx]
-        return f["clean"], "帧%d %.1fm" % (k, f.get("_z", 0))
+        return (f["clean"], "帧%d %.1fm" % (k, f.get("_z", 0)),
+                {"seq": int(k), "capture": None, "age": 0.0,
+                 "stage": "offline", "recv": time.monotonic()})
     import urllib.request
-    with urllib.request.urlopen(SNAP_RAW, timeout=3) as r:   # 2026-12-24: 5→3 s（O 在主循环里读图，超时别太长）
-        raw = r.read()
+    import urllib.error
+    req = urllib.request.Request(SNAP_RAW, headers={"Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=OBS_TIMEOUT_S) as r:
+            raw = r.read()
+            hdrs = r.headers
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError("8091 /raw.jpg HTTP %s（请更新地面端 window_gcs_far.py）"
+                           % exc.code)
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-    # 兼容两种 8091 输出：
-    #   · 旧并排双目 3840x1080（宽高比 ≥ 2）→ 只取左目（旧红点坐标按左目归一化）
-    #   · 2026-12-30 起新 GCS 输出单幅 1920x1080（网页满框）→ 整幅使用，不再切半
-    if img is not None and img.shape[1] >= 2 * img.shape[0]:
-        img = np.ascontiguousarray(img[:, :img.shape[1] // 2])
-    return img, "8091/raw(左目)"
+    if img is None:
+        raise RuntimeError("8091 /raw.jpg 解码失败")
+    seq_s = hdrs.get("X-Frame-Seq")
+    age_s = hdrs.get("X-Frame-Age")
+    if seq_s is None or age_s is None:
+        raise RuntimeError("8091 /raw.jpg 缺少 X-Frame-Seq/X-Frame-Age（旧版 GCS？）")
+    try:
+        seq = int(seq_s)
+    except (TypeError, ValueError):
+        raise RuntimeError("8091 /raw.jpg 帧号非法: %r" % (seq_s,))
+    try:
+        age = max(0.0, float(age_s))
+    except (TypeError, ValueError):
+        raise RuntimeError("8091 /raw.jpg 帧龄非法: %r" % (age_s,))
+    capture = None
+    cap_s = hdrs.get("X-Frame-Capture")
+    if cap_s not in (None, "", "nan", "NaN"):
+        try:
+            v = float(cap_s)
+            capture = v if np.isfinite(v) else None
+        except (TypeError, ValueError):
+            capture = None
+    stage = hdrs.get("X-Frame-Stage") or ""
+    meta = {"seq": seq, "capture": capture, "age": age,
+            "stage": stage, "recv": time.monotonic()}
+    cap_s2 = ("%.3f" % capture) if capture is not None else "-"
+    return (img, "raw seq=%s cap=%s age=%.2fs stage=%s" % (seq, cap_s2, age, stage or "-"),
+            meta)
 
 
 
@@ -561,20 +761,29 @@ def _yolo_offline_frames(video, start=0.45, step=1):
 
 def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offline_fps=10.0):
     merge = not bool(getattr(a, "no_merge", False))
-    # 交接观察位（米）→ 单窗像素宽。默认 10 m ≈ 235 px（f=1566.1, 窗 1.5 m；文豪交接区间 7–10 m）
-    stop_m = float(getattr(a, "stop_m", 10.0) or 10.0)
+    # 交接观察位（米）→ 单窗像素宽。文豪 2026-12-30 建议先按 **8.5 m** 回放；
+    # 这是基于单窗宽的粗估（f=1566.1, 窗 1.5 m），不是双目测距；联排窗/合框必须现场
+    # 用垂距核对，不能把某个像素数当固定真值。最终停靠前会双目复核。
+    stop_m = float(getattr(a, "stop_m", 8.5) or 8.5)
+    if stop_m < 8.0 or stop_m > 9.0:
+        print("▌ ⚠ --stop-m %.2f 超出建议的 8–9 m；交接距离仍以现场/双目复核为准" % stop_m,
+              flush=True)
     stop_px = int(round(F_PX * WIN_M / max(1.0, stop_m)))
-    blind_max = float(getattr(a, "blind_push", 2.0) or 0.0)   # 最后几米盲走上限（0=关）
-    watchdog = bool(getattr(a, "watchdog", True))            # "3 秒没接近"看门狗（真机默认开）
+    # 新协议不再盲走、不再定时发 W；blind_max 仅为旧参数兼容保留，永远不会触发。
+    watchdog = bool(getattr(a, "watchdog", True))
     st = {"cands": None, "tracker": None, "sel": None, "idx": 0,
           "frame": None, "t_sel": 0.0, "quit": False, "t_adv": 0.0, "handoff": False,
-          "det_busy": False, "det_done": None}
+          "handoff_pending": False, "t_phase": None, "t_sent_t": 0.0,
+          "far_stop_needed": False, "far_space_t": 0.0,
+          "frame_meta": None, "det_busy": False, "det_done": None}
 
     def grab():
         if live:
-            return grab_frame(live, offline_frames or [], 0)
+            return grab_frame_meta(live, offline_frames or [], 0)
         k, f = offline_frames[st["idx"] % len(offline_frames)]
-        return f["clean"], "帧%d" % k
+        return (f["clean"], "帧%d" % k,
+                {"seq": int(k), "capture": None, "age": 0.0,
+                 "stage": "offline", "recv": time.monotonic()})
 
     def push_advice(ms=None, text=None, track_state="live"):
         # ★ 2026-12-07: 桌面演练（没 --live）不写 advice.json。
@@ -650,10 +859,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("=" * 70)
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
           % ("连飞机" if live else "桌面演练", _inj))
-    print("  I = 检测出候选    1-9/#0/Shift+1..0 = 选 #1..#20    B = 合并开关    O = 自动接近到观察位（默认 10 m / 235 px）")
-    print("  U = 环视巡逻（原地 45° 一档转一圈，找到像窗户的候选就停并出编号）")
+    print("  I = 检测出候选    1-9/#0/Shift+1..0 = 选 #1..#20    B = 合并开关    O = 连续跟踪/远距（默认 8.5 m 停发；p + , / .）")
+    print("  U = 旧环视（窗户模式已停用，不再补发 Q/E/R/F；仅旧非窗户手动段保留）")
     print("  N/[ = 离线换帧    Esc = 退出")
-    print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / V / 回车")
+    print("  T：O 中只打断（发空格）；停稳后再按 T，确认停稳→单发 t→等宿主接受才清选择")
+    print("  其余键全部原样转发：WASD / R F / Q E / 空格 / M / L / X / Y / V / 回车")
     if live and not moving:
         print("  ⚠ dry-run：飞机任务没在跑 → 按 T/G/L/X/M/V 只本地打印/回显，看不到飞机提示（要提示请 4→2 真动）")
     print("  巡逻：T 开始/恢复  y+回车 确认红点  n+回车 继续  N 直接进模式  C 取消暂停  V 重设 A（手动段，真飞）")
@@ -674,9 +884,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             _tag_out = _tag
             try:
                 _i = _img
+                _meta = None
                 if _i is None:                       # I 键：取图也放后台（grab_frame 自带 5 s 超时）
                     try:
-                        _i, _tag_out = grab()
+                        _i, _tag_out, _meta = grab()
                     except Exception as e:
                         print("\n▌ 取图失败: %s: %s" % (type(e).__name__, e), flush=True)
                         return
@@ -684,6 +895,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         print("\n▌ 取到空图", flush=True)
                         return
                     st["frame"] = _i
+                    st["frame_meta"] = _meta
                 _r = do_detect(_i)
             except Exception as e:
                 # 例如 yf.detect 返回结构异常导致 CandidateList 报错：只提示，不崩控制台，
@@ -698,10 +910,64 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         print("▌ 检测中…（后台进行，期间按键照常响应；YOLO 冷启动第一次约 10 s）", flush=True)
         return True
 
+    def _send_key(ch):
+        """主循环透传：文本确认保留大小写，快捷键模式用归一化后的副本。"""
+        if live and ch and ch != "?":
+            flight.send(_outgoing_char(ch, flight.shortcut_mode))
+
+    def _clear_far_selection(text):
+        st.update({"cands": None, "tracker": None, "sel": None, "handoff": True,
+                   "handoff_pending": False, "t_phase": None,
+                   "far_stop_needed": False, "far_space_t": 0.0})
+        try:
+            _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
+                      if st["frame"] is not None else (1920, 1080))
+            write_advice_yolo([], None, merge, None, None, _w, _h, text=text)
+        except Exception:
+            pass
+
+    def _service_t():
+        """非阻塞服务 T 时序：空格停稳确认 → 单发 t → 等宿主进入窗户流程才清选择。"""
+        phase = st.get("t_phase")
+        if not phase:
+            return
+        now = time.time()
+        if phase == "stop_wait":
+            if flight.far_stopped_t >= float(st.get("t_stop_wait_from", now)) - 0.05:
+                st["t_phase"] = "handoff_wait"
+                st["t_sent_t"] = now
+                flight.send("t")
+                print("\n▌ T：已确认远距停稳 → 单独发 t；等待宿主进入窗户流程"
+                      "（确认前保留远距选择、不再发方向）", flush=True)
+            elif now > float(st.get("t_stop_wait_deadline", now + 1.5)):
+                st["t_phase"] = None
+                st["handoff_pending"] = False
+                print("\n▌ T：1.5 s 内没看到『远距已停发/stop』回显 → 未发 t；"
+                      "选择保留，请先停稳/确认后重按 T", flush=True)
+        elif phase == "handoff_wait":
+            if flight.window_check_ok:
+                # 独立 check 的 bench 接受 T 时静默，没有 B 窗口/窗户阶段回显；
+                # 这里不算 drive 的“宿主已接管”，不清远距选择。
+                st["t_phase"] = None
+                st["handoff_pending"] = False
+                print("\n▌ check 模式：T 已发出（bench 静默接受，无 B 窗口/无窗户阶段回显）；"
+                      "保留远距选择，不按 drive 接管清除", flush=True)
+                return
+            if flight.window_flow_t >= float(st.get("t_sent_t", now)) - 0.05:
+                _clear_far_selection("已交接（等待宿主接管后清空）")
+                print("\n▌ 宿主已进入窗户流程 → 现在才清空远距选择；"
+                      "B 窗口 SELECT 点单格，READY 后 K + 回车确认", flush=True)
+            elif now - float(st.get("t_sent_t", now)) > 4.0:
+                st["t_phase"] = None
+                st["handoff_pending"] = False
+                print("\n▌ T：4 s 内没看到『[窗户] PATROL/SELECT/…』阶段回显 → "
+                      "保留远距选择；不会自动恢复前进，可停稳后重试 T", flush=True)
+
     while True:
         if st.get("quit"):                 # U 注入中 / O 自动接近中按 Esc 置的退出标记（以前设了没人看）
             print("\n▌ 退出控制台（飞机保持当前状态）", flush=True)
             break
+        _service_t()
         # 检测结果（I 键在后台线程里跑，检测期间按键照常响应；2026-12-17）
         if st.get("det_done") is not None:
             _r, _tag, _t0 = st["det_done"]
@@ -717,9 +983,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         if k is None:
             time.sleep(0.01)
             continue
+        kl = k.lower() if isinstance(k, str) else k
         # 2026-12-30：H = 显示/隐藏在网页识别画面里的文豪近端框（本地键，不转发飞机，
         # 也不打断 U/O 自动流程；旧远距框仍由 I 触发，两层允许重叠）。
-        if k == "h":
+        if kl == "h":
             _toggle_newview()
             continue
         if st.get("sweep_active"):
@@ -729,37 +996,41 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if _sev is not None and not _sev.is_set():
                 _sev.set()
                 print("\n▌ 环视：收到按键 %r → 停止转（该键照常处理）" % k, flush=True)
-            if k == "\x1b":
+            if kl == "\x1b":
                 _t0 = time.time()
                 while st.get("sweep_active") and time.time() - _t0 < 1.0:
                     time.sleep(0.02)
                 print("\n▌ 退出控制台（飞机保持当前状态）")
                 break
-            if k in "iubogt" or _cand_no_for_key(k) is not None:
+            if kl in "iubogt" or _cand_no_for_key(k) is not None:
                 # 2026-12-30：等环视真正停下后继续处理这个键（I 可立即重新检测 / T 可交接），
                 # 不再要求用户再按一次。
                 _t0 = time.time()
                 while st.get("sweep_active") and time.time() - _t0 < 1.5:
                     time.sleep(0.02)
                 print("▌ 环视已停：继续处理按键 %r" % k, flush=True)
-            elif k not in "lx":
+            elif kl not in "lx":
                 # 2026-12-30：WASD/RF/QE/空格等手动键也必须等环视转停后再交飞机，
                 # 避免自动 e 和手动键混在一批；L/X 紧急键不等，立即往下透传。
                 _t0 = time.time()
                 while st.get("sweep_active") and time.time() - _t0 < 1.5:
                     time.sleep(0.02)
             # 其它键（l / w a s d r f q e / 空格 / ...）→ 走下面的正常处理（透传给飞机）
-        if k == "\x1b":
+        if kl == "\x1b":
             print("\n▌ 退出控制台（飞机保持当前状态）")
             break
         # ---- I：检测 ----
-        if k == "i":
+        if kl == "i":
             # 2026-12-30：T 交接后（新 host 窗户流程）不能再靠 I 重置 handoff；
             # 交接前随时按 I 都会重新取图检测，不受影响。
             if st.get("handoff"):
                 print("\n▌ 已交接给窗户流程：不再用远距 I 检测；H 可选把文豪画面叠到网页；"
                       "请在 B 检测窗口点选目标窗格（或按数字 1/2.. 等价点窗格中心）；"
                       "READY 后按 K+回车确认", flush=True)
+                continue
+            if st.get("handoff_pending"):
+                print("\n▌ T 正在等待宿主接管/停稳确认：保留远距选择，暂不重检；"
+                      "请稍候（失败后会自动解除等待，可重试 T）", flush=True)
                 continue
             if st.get("det_busy"):
                 print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
@@ -773,11 +1044,22 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             # ★ 交接（T）之后 / 真飞且不在手动段 → 数字必须原样给文豪（他按数字 + T 选点）
             # ★ 2026-12-07: 加 `and moving` —— dry-run 下不跑 fly.sh，flight.manual_ok 永远是 False，
             #   以前会把数字全透传出去，导致"按数字选不了候选"（tracker 也就建不起来）。
-            if st.get("handoff") or (live and moving and not flight.manual_ok):
-                if st.get("handoff") and k.isdigit() and k != "0" and _try_pane_click(k):
+            if st.get("handoff_pending"):
+                print("\n▌ T 正在等待宿主接管确认：暂不选窗/不改远距选择，请稍候", flush=True)
+                continue
+            if st.get("handoff"):
+                if flight.window_mode:
+                    # 窗户流程数字只作“备用选窗格”。画面已更新/未到 SELECT/
+                    # 窗格对不上时提示重选，绝不把数字透传给飞机当成别的东西。
+                    if kl.isdigit() and kl != "0" and _try_pane_click(kl):
+                        continue
+                    print("\n▌ 近端选窗画面未就绪或已更新，未发送数字；请重看 B 窗口后"
+                          "用鼠标点单格（或稍后重按数字）", flush=True)
                     continue
-                if live and k != "?":
-                    flight.send(k)
+                _send_key(k)
+                continue
+            if live and moving and not flight.manual_ok and not flight.window_check_ok:
+                _send_key(k)
                 continue
             cl = st["cands"]
             if cl is not None and cl.valid():
@@ -794,7 +1076,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 tr = st["tracker"]
                 print("\n▌ 锁定 #%d  score %.2f  单窗宽 %.0f px  估距 %.1f m"
                       % (no, c.score, tr.window_width_px(), tr.dist_m()), flush=True)
-                print("▌   → 已隐藏其它框，只留绿色跟踪框；按 O 才会每帧持续更新（纯查看不发 W；真飞到 %.1f m 停）"
+                print("▌   → 已隐藏其它框，只留绿色跟踪框；按 O 才会每帧持续更新（纯查看不发控制；真飞到 %.1f m 停）"
                       % stop_m, flush=True)
                 print("▌     不按 O 时框停在锁定位置；按 WASD 自己靠近也请按 O 启动连续跟踪；到观察位按 T 交接",
                       flush=True)
@@ -803,11 +1085,13 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if cl is not None:
                 print("\n▌ 候选已过期（>%.0f s），选号键按原样透传；要选请重按 I"
                       % CandidateList.TTL, flush=True)
-            if live and k != "?":
-                flight.send(k)
+            _send_key(k)
             continue
         # ---- B：合并开关 ----
-        if k == "b":
+        if kl == "b":
+            if st.get("handoff_pending"):
+                print("\n▌ T 正在等待宿主接管确认：暂不切换合并/重检，请稍候", flush=True)
+                continue
             merge = not merge
             print("\n▌ 合并 → %s（已取消锁定，需重新按数字）" % ("开" if merge else "关"),
                   flush=True)
@@ -819,7 +1103,14 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         #   任何键都会给环视发停止信号；'l' 等飞行键照常透传给飞机（任何时刻 L 都能降落）。
         #   每档：右转 45°(e) → 停稳 → 连拍 2 帧 YOLO → score/窗宽达标且两帧都命中 → 停并出编号
         #   （接 数字选 → O 自动接近 → T 交接）。第 0 档先看当前视野（不转）。I 仍是单帧检测。
-        if k == "u":
+        if kl == "u":
+            if st.get("handoff_pending"):
+                print("\n▌ T 正在等待宿主接管确认：暂不环视，请稍候", flush=True)
+                continue
+            if live and (flight.window_manual_ok or flight.window_check_ok):
+                print("\n▌ 窗户新协议：U 环视停用（不再发 Q/E/R/F）。"
+                      "请用 I → 选号 → O；方向由机载按 , / . 平滑处理", flush=True)
+                continue
             if live and moving and not flight.manual_ok:
                 print("\n▌ 现在不是手动段（阶段=%s），不执行环视" % flight.stage, flush=True)
                 continue
@@ -875,7 +1166,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             if stop_evt.is_set():
                                 break
                             try:
-                                img, tag = grab()
+                                img, tag, _meta = grab()
                             except Exception as e:
                                 print("\n▌ 环视：取图失败 %s: %s" % (type(e).__name__, e),
                                       flush=True)
@@ -929,14 +1220,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             threading.Thread(target=_sweep_worker, daemon=True, name="u-sweep").start()
             continue
 
-        # ---- O：自动接近 ----
-        if k == "o":
-            # ★ 2026-12-14: #28 巡逻模式用 "no" 回复（继续巡逻）—— "no" 的 o 必须透传给飞机。
-            #   已交接（按过 T/G）→ 透传；真飞且不在手动段（巡逻/自动段）→ 透传；
-            #   手动段（以及 dry-run，moving=False）才走「自动接近」。
-            if live and (st.get("handoff") or (moving and not flight.manual_ok)):
-                if live and k != "?":
-                    flight.send(k)
+        # ---- O：连续跟踪 + 远距协议（p 一次，然后 , / . 约 20 Hz）----
+        if kl == "o":
+            if live and st.get("handoff_pending"):
+                print("\n▌ T 正在等待停稳/宿主接管确认：暂不重新进入 O；失败解除后可重试", flush=True)
+                continue
+            # 已交接 → 透传给飞机；真飞且既不在手动段、也不在 check [仅联调] → 透传
+            # （例如巡逻提示 "no" 的 o）。drive 的远距只认 [窗户] 手动 回显。
+            if live and (st.get("handoff") or (moving and not flight.manual_ok
+                                              and not flight.window_check_ok)):
+                _send_key(kl)
                 continue
             if st.get("det_busy"):
                 # 2026-12-22: yf(YoloFinder) 共用一个 socket，不线程安全 —— 后台检测没完时不能再来一个 detect
@@ -947,167 +1240,220 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if tr is None:
                 print("\n▌ 先 I 再按数字锁定一个候选", flush=True)
                 continue
-            max_appr = float(getattr(a, "max_approach_s", 30.0) or 30.0)
-            if not moving:
-                max_appr = max(max_appr, 60.0)   # 纯查看：人拿着走，给足 60 s，不用 30 s 截断
-            print("\n▌ 自动接近到观察位（单窗宽 ≥%d px ≈ %.1f m / 跟丢 / 按键 即停；最长 %.0f s）"
+            if moving and not flight.far_ready:
+                print("\n▌ 未收到窗户手动段回显（drive 的『[窗户] 手动』）或独立 check 回显"
+                      "（『[仅联调]』）—— 不进入 O、不发 p；请先核对 WINDOW_LIVE 与阶段",
+                      flush=True)
+                continue
+            max_appr = 300.0
+            if not live:
+                # 离线回放可短一点便于调试；真机/纯查看统一 300 s，不再有 30/60 s 截断
+                max_appr = max(1.0, float(getattr(a, "max_approach_s", 300.0) or 300.0))
+            print("\n▌ 连续跟踪/远距（单窗宽 ≥%d px ≈ %.1f m / 跟丢 / 按键 即停；最长 %.0f s）"
                   % (stop_px, stop_m, max_appr), flush=True)
             if not moving:
-                print("▌   纯查看：只跟踪/显示，不发 W（可走 60 s）；ROI 检测 + KLT 光流兜底已启用", flush=True)
-            reason = "达到上限"
-            t_start = time.time()
+                print("▌   纯查看：只跟踪/显示，不发任何控制键（最长 300 s）；"
+                      "使用 8091 /raw.jpg 无叠框左图 + 帧号/帧龄", flush=True)
+            else:
+                print("▌   新协议：新帧确认目标后发一次 p + 首个方向；之后每拍只发 , 左前 / "
+                      "/ 正前 / . 右前（约 20 Hz）；不补 W/QE/RF", flush=True)
+                print("▌   p 后等『远距已启用 / 远距 start』回显；未见到就停，不自动重发 p", flush=True)
+            reason = "达到上限(%.0f s)" % max_appr
+            t_start = time.monotonic()
             pushed = 0
             w_hist = []                      # (t, wpx) 用于"没在接近"看门狗
-            stop_evt = threading.Event()
+            stall = {"n": 0}
             flow = FlowTracker()
             flow_run = 0
             yolo_miss = 0
             flow_cap = 8 if moving else 15   # 连续光流兜底帧上限，防长期漂移
             o_warned = [False]
-            auto_center = bool(getattr(a, "auto_center", False))
-            steer = {"mode": "center" if auto_center else "approach"}
-            st["steer_mode"] = steer["mode"]
-
-            def _inject_w():
-                # ★必须 ~20 Hz 连续发：远端有 0.3 s 死区，一秒才发两次会"走一下停一下"
-                while not stop_evt.is_set():
-                    if moving:
-                        if not auto_center:
-                            flight.send("w")
-                        else:
-                            # 分时自动对准：Q/E 水平转向、R/F 升降；对好再 W；不能同批发两个移动键
-                            try:
-                                h, w = st["frame"].shape[:2]
-                            except Exception:
-                                w, h = 1920, 1080
-                            try:
-                                b = tr.box
-                                ex = (float(b[0]) + float(b[2])) / 2.0 - w / 2.0
-                                ey = (float(b[1]) + float(b[3])) / 2.0 - h / 2.0
-                                wpx_ = tr.window_width_px()
-                            except Exception:
-                                ex = ey = 0.0
-                                wpx_ = 100.0
-                            key, dur, mode = _auto_center_step(ex, ey, w, h, wpx_, steer["mode"])
-                            if mode != steer["mode"]:
-                                print("\n▌   [对准] %s" % ("→ 前进" if mode == "approach" else "→ 纠偏"),
-                                      flush=True)
-                            steer["mode"] = mode
-                            st["steer_mode"] = mode
-                            if key == "w":
-                                flight.send("w")
-                            else:
-                                t_end = time.time() + dur
-                                while not stop_evt.is_set() and time.time() < t_end:
-                                    flight.send(key)
-                                    time.sleep(1.0 / HZ)
-                                continue
-                    time.sleep(1.0 / HZ)
-
-            th = None
+            st["far_stop_needed"] = False
+            st["far_space_t"] = 0.0
+            round_wall = time.time()
+            sender = None
             if moving:
-                th = threading.Thread(target=_inject_w, daemon=True)
-                th.start()
+                def _far_gate():
+                    return (flight.far_ready,
+                            flight.far_enabled_t >= round_wall,
+                            flight.alive())
 
-            def _o_key(ch):
-                """O 期间的按键：Esc/L/X 等立即透传；I/U/O/B/G/T/数字 属于本控制台，
-                等 O 停稳后再交主循环处理（避免把 T 和最后的 w 拼在同一批里被新 host 丢掉）。"""
-                stop_evt.set()
-                if th is not None:
-                    th.join(timeout=0.15)   # 先停自动 w，避免手动键后面还跟着自动注入
-                if ch == "\x1b":
+                sender = FarSender(send_fn=flight.send, gate_fn=_far_gate)
+                sender.begin_round(threaded=True)
+            o_ctl = {"active": True, "reason": None, "stop_sent": False,
+             "round_wall": round_wall}
+            revoke_cn = {
+                "tracking_invalid": "新帧跟踪无效/读框异常（已停发）",
+                "stale_observation": "超过 0.45 s 没有新的有效观测（已停发）",
+                "send_gap": "发送线程间隔 ≥0.3 s（已停发，不恢复）",
+                "no_enable_echo": "p 后未看到『远距已启用/start』回显（已停发，不重发 p）",
+                "left_manual_or_check": "已退出手动段 / [仅联调] 分支（已停发）",
+                "remote_exit": "远端 SSH 进程已退出（已停发）",
+                "sender_error": "发送线程异常（已停发）",
+                "bad_direction": "方向字符非法（已停发）",
+            }
+
+            def _mark_space():
+                if moving and sender is not None and sender.p_sent:
+                    st["far_space_t"] = time.time()
+                    o_ctl["stop_sent"] = True
+
+            def _handle_o_key(ch):
+                """O 独立读键线程：接管/紧急键立即行动；不依赖取图或推理。
+
+                任何会结束 O 的键都先撤销发送线程（并由发送器互斥地转发/空格），
+                之后主循环/发送线程都不可能补发旧方向。"""
+                kk = ch.lower() if isinstance(ch, str) else ch
+                if not o_ctl.get("active"):
+                    # O 正在收尾的极短窗口里，紧急键仍必须送出去，不能被吞掉
+                    if kk in ("l", "x"):
+                        if moving:
+                            flight.send(kk)
+                    elif kk == "\x1b":
+                        st["quit"] = True
+                    return
+
+                if kk == "h":
+                    _toggle_newview()
+                    return
+                if kk == "o":
+                    if not o_warned[0]:
+                        o_warned[0] = True
+                        print("\n▌ O 进行中（再按 O 忽略）；要停按其它键（L/X 立即透传）",
+                              flush=True)
+                    return
+                if kk in (",", ".", "/", "p"):
+                    # 方向/p 只由发送线程按目标偏差自动发；键盘上的这两个字符不重复注入
+                    return
+                o_ctl["active"] = False
+                if kk == "\x1b":
+                    if sender is not None:
+                        p_was = sender.p_sent
+                        sender.request_stop(send_space=True, reason="esc")
+                        if p_was:
+                            _mark_space()
                     st["quit"] = True
+                    o_ctl["reason"] = "Esc 退出（已停发远距）"
                     return
-                if ch in "iubogt" or _cand_no_for_key(ch) is not None:
+                if kk in ("l", "x"):
+                    if sender is not None:
+                        sender.takeover_send(kk)      # 先撤销自动输出，再立即转发
+                    elif moving:
+                        flight.send(kk)
+                    o_ctl["stop_sent"] = True
+                    o_ctl["reason"] = "紧急接管 %s（立即转发，已停自动发送）" % kk.upper()
+                    return
+                if kk == "t":
+                    # 活动中直接 T：只打断远距；发一次空格，不转发 t。停稳后由用户再按 T。
+                    if sender is not None:
+                        if sender.p_sent:
+                            sender.takeover_send(" ")
+                            _mark_space()
+                        else:
+                            sender.revoke("t_interrupt")
+                    elif moving:
+                        flight.send(" ")
+                    o_ctl["reason"] = ("T 中断远距（已发空格，未发 t）；"
+                                       "停稳后请再按一次 T 交接")
+                    return
+                if (kk in "iubogt" or _cand_no_for_key(ch) is not None
+                        or ((not live) and kk in ("n", "["))):
+                    if sender is not None:
+                        p_was = sender.p_sent
+                        sender.request_stop(send_space=True, reason="local_key")
+                        if p_was:
+                            _mark_space()
+                    elif moving:
+                        flight.send(" ")
                     st.setdefault("defer", []).append(ch)
+                    o_ctl["reason"] = "本地键 %r 中断（已停发，按键稍后交给主循环）" % ch
                     return
-                if ch and ch != "?" and live:
-                    flight.send(ch)
+                # 其它按键 = 人工接管/手动控制键：撤销后立即转发这个键本身
+                out = _outgoing_char(ch, True)
+                if sender is not None:
+                    sender.takeover_send(out)
+                elif moving:
+                    flight.send(out)
+                if moving and out == " ":
+                    _mark_space()
+                o_ctl["stop_sent"] = True
+                o_ctl["reason"] = "手动接管 %r（已停发自动方向）" % out
+
+            pump = KeyPump(keys, _handle_o_key)
+            pump.start()
 
             try:
                 while True:
-                    kk = keys.get()
-                    if kk:
-                        if kk == "h":
-                            _toggle_newview()
-                            continue
-                        if kk == "o":
-                            if not o_warned[0]:
-                                o_warned[0] = True
-                                print("\n▌ O 跟踪进行中（再按 O 不打断）；要停按其它键（L/X 立即透传）", flush=True)
-                            continue
-                        _o_key(kk)
-                        reason = "按键 %r 中断" % kk
+                    if o_ctl.get("reason"):
+                        reason = o_ctl["reason"]
                         break
-                    if time.time() - t_start > max_appr:
+                    if not o_ctl.get("active"):
+                        reason = "O 已停止"
+                        break
+                    if time.monotonic() - t_start > max_appr:
                         reason = "超时(%.0f s)" % max_appr
+                        break
+                    if moving and not flight.alive():
+                        reason = "远端 SSH 进程已退出（停发）"
+                        break
+                    if moving and not flight.far_ready:
+                        reason = "已退出手动段/[仅联调] 分支（停发）"
+                        o_ctl["no_t"] = True
+                        break
+                    if sender is not None and sender.revoked_reason:
+                        reason = revoke_cn.get(sender.revoked_reason,
+                                              "发送端停止: %s" % sender.revoked_reason)
+                        if sender.revoked_reason in ("left_manual_or_check", "remote_exit"):
+                            o_ctl["no_t"] = True
                         break
                     if not live:
                         # 离线演示：每次迭代推进 1 帧（快速播放，方便看效果）
                         st["idx"] = (st["idx"] + 1) % len(offline_frames)
                     try:
-                        img, tag = grab()
+                        img, tag, meta = grab()
                     except Exception as e:
-                        reason = "取图失败: %s" % e
+                        reason = "取图失败（停发）: %s" % e
                         break
                     if img is None:
                         time.sleep(0.05)
                         continue
                     st["frame"] = img
-                    # ★ 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标
-                    # 2026-12-24: detect 放小线程里等，期间每 20 ms 读一次键 → 任何时候按 L 都能立刻转发
-                    #   （以前 yf.detect 同步调用，超时最长 8 s，这 8 s 里 L 读不到）。
-                    #   detect 线程没结束时 st["det_busy"]=True → 主循环的 I/B 不会并发用同一个 YOLO socket。
-                    _ores = {}
-                    st["det_busy"] = True
+                    st["frame_meta"] = meta
+                    # 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标。
+                    # 取图/推理都在这个线程里，接管键由 KeyPump 另一个线程读取；
+                    # 发送线程按帧龄与接管状态自行停发，不会被这里的 0.8 s 推理卡住。
                     # 每 10 帧全图重锚；连续靠光流/coast 时提前全图重锚（低帧率时更稳）
                     use_full = ((pushed % 10 == 0) or (flow_run >= 3) or (yolo_miss >= 3))
-
-                    def _o_detect():
-                        try:
-                            if use_full:
-                                _ores["r"] = yf.detect(img, conf=0.05, merge=merge,
-                                                       merge_gap=a.merge_gap, topk=20,
-                                                       timeout=8.0)
-                            else:
-                                rx1, ry1, rx2, ry2 = _roi_for_box(img.shape, tr.box)
-                                crop = img[ry1:ry2, rx1:rx2]
-                                rr = yf.detect(crop, conf=0.05, imgsz=640, merge=False,
-                                               topk=20, timeout=8.0)
-                                rr["boxes"] = [[b[0] + rx1, b[1] + ry1,
-                                                b[2] + rx1, b[3] + ry1, b[4]]
-                                               for b in rr.get("boxes", [])]
-                                _ores["r"] = rr
-                        except Exception as _e:
-                            _ores["err"] = _e
-                        finally:
-                            st["det_busy"] = False
-
-                    _oth = threading.Thread(target=_o_detect, daemon=True, name="o-detect")
-                    _oth.start()
-                    _okk = None
-                    while _oth.is_alive():
-                        _oth.join(0.02)
-                        _okk = keys.get()
-                        if _okk:
-                            if _okk == "h":
-                                _toggle_newview()
-                                continue
-                            if _okk == "o":
-                                continue
-                            break
-                    if _okk:
-                        _o_key(_okk)
-                        reason = "按键 %r 中断" % _okk
+                    st["det_busy"] = True
+                    try:
+                        if use_full:
+                            r = yf.detect(img, conf=0.05, merge=merge,
+                                          merge_gap=a.merge_gap, topk=20, timeout=8.0)
+                        else:
+                            rx1, ry1, rx2, ry2 = _roi_for_box(img.shape, tr.box)
+                            crop = img[ry1:ry2, rx1:rx2]
+                            rr = yf.detect(crop, conf=0.05, imgsz=640, merge=False,
+                                           topk=20, timeout=8.0)
+                            rr["boxes"] = [[b[0] + rx1, b[1] + ry1,
+                                            b[2] + rx1, b[3] + ry1, b[4]]
+                                           for b in rr.get("boxes", [])]
+                            r = rr
+                    except Exception as e:
+                        reason = "YOLO 检测失败（停发）: %s: %s" % (type(e).__name__, e)
                         break
-                    if "err" in _ores:
-                        reason = "YOLO 检测失败: %s: %s" % (
-                            type(_ores["err"]).__name__, _ores["err"])
+                    finally:
+                        st["det_busy"] = False
+                    try:
+                        high = [b for b in r["boxes"] if b[4] >= a.yolo_conf]
+                        low = [b for b in r["boxes"] if 0.05 <= b[4] < a.yolo_conf]
+                    except Exception as e:
+                        reason = "检测结果结构异常（停发）: %s: %s" % (type(e).__name__, e)
                         break
-                    r = _ores["r"]
-                    high = [b for b in r["boxes"] if b[4] >= a.yolo_conf]
-                    low = [b for b in r["boxes"] if 0.05 <= b[4] < a.yolo_conf]
-                    ok, tsrc = tr.update(high, low)
+                    try:
+                        ok, tsrc = tr.update(high, low)
+                    except Exception as e:
+                        reason = "跟踪更新异常/读框失败（停发）: %s: %s" % (type(e).__name__, e)
+                        break
                     # 2026-12-30：YOLO 短时漏检 → KLT 光流兜底（视频里“连续 21 帧无观测”）
                     if ok:
                         flow_run = 0
@@ -1133,7 +1479,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 if v > best:
                                     best, chosen = v, b[:4]
                             box_use = chosen if chosen is not None else prop
-                            tr.accept(box_use, source="flow")
+                            try:
+                                tr.accept(box_use, source="flow")
+                            except Exception as e:
+                                reason = "光流框更新异常（停发）: %s: %s" % (
+                                    type(e).__name__, e)
+                                break
                             ok, tsrc = True, "flow"
                             flow_run += 1
                             try:
@@ -1149,130 +1500,178 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         yolo_miss = 0
                     else:
                         yolo_miss += 1
-                    wpx = tr.window_width_px()
+                    try:
+                        wpx = float(tr.window_width_px())
+                    except Exception as e:
+                        reason = "读取跟踪框宽异常（停发）: %s: %s" % (type(e).__name__, e)
+                        break
+                    if not np.isfinite(wpx) or wpx <= 0:
+                        reason = "跟踪框宽非法（停发）"
+                        break
+                    # 把这一帧（原始帧号 + 帧龄 + 跟踪结果）交给远距发送器。
+                    # 同一帧号重复返回不会续期；开始发送后，新帧失锁/坏框/超时立即停发。
+                    if sender is not None:
+                        try:
+                            box_now = tr.box if ok else None
+                            sender.observe(
+                                meta.get("seq"), bool(ok),
+                                box_now, img.shape[1],
+                                source_age=float(meta.get("age") or 0.0))
+                        except Exception:
+                            sender.revoke("observe_error")
+                        if sender.revoked_reason:
+                            # 接管键先撤销发送器，再转发；这里的 revoked_reason
+                            # 是 "takeover"，要优先用按键线程留下的更具体原因。
+                            reason = o_ctl.get("reason") or revoke_cn.get(
+                                sender.revoked_reason,
+                                "发送端停止: %s" % sender.revoked_reason)
+                            if sender.revoked_reason in ("left_manual_or_check", "remote_exit"):
+                                o_ctl["no_t"] = True
+                            break
                     if not ok and tr.lost:
                         reason = getattr(tr, "reason", "") or (
                             "跟丢（连续 %d 帧没检到）" % tr.missed)
-                        # ── 最后几米"盲走"兜底（2026-12-06；2026-12-30 观察位改 10 m）──
-                        #   近距离（窗 >150 px）模型本来就不稳（v2 尾段实测 0 框），
-                        #   但到观察位（默认 10 m）还差一点 → 用**最后可信的框宽**
-                        #   推出还差多少米，直飞这段（前视、有上限、任意键可中断）。
-                        d_last = F_PX * WIN_M / max(1.0, tr.window_width_px())
-                        need = d_last - stop_m
-                        if blind_max > 0 and 0.2 <= need <= blind_max:
-                            t_blind = need / TELEOP_XY_SPEED
-                            print("\n▌   ↳ 最后估距 %.1f m，距观察位 %.1f m：盲走 %.1f m（%.2f s）"
-                                  % (d_last, need, need, t_blind), flush=True)
-                            stop_evt.set()
-                            if th is not None:
-                                th.join(timeout=0.5)
-                            if moving:
-                                def _poll_no_h():
-                                    while True:
-                                        _c = keys.get()
-                                        if _c is None:
-                                            return None
-                                        if _c == "h":
-                                            _toggle_newview()
-                                            continue
-                                        if _c == "o":
-                                            continue
-                                        return _c
-                                _st, _kk = flight.burst("w", t_blind, keypoll=_poll_no_h)
-                                time.sleep(DEADMAN)
-                                if _st == "key":
-                                    print("▌   ★ 盲走被 %r 打断（已停）" % _kk, flush=True)
-                                    # 2026-12-24: 以前这里把打断的键吞掉了（按 L 没转发 → 不降落）
-                                    _o_key(_kk)
-                            reason += "；已按最后估距盲走 %.1f m" % need
                         break
                     if ok and wpx >= stop_px:
                         reason = ("到达观察位（单窗宽 %.0f px ≥ %d px ≈ %.1f m）"
                                   % (wpx, stop_px, stop_m))
                         break
-                    # 看门狗（只在真机模式）：3 秒内框宽没涨 → 说明没在接近，停
-                    now = time.time()
-                    centering = bool(auto_center and moving and st.get("steer_mode") == "center")
-                    if centering:
-                        w_hist = []        # 对准阶段暂停前进，不能用“框宽没涨”看门狗
-                    else:
+                    # 看门狗（真飞自动前进时）：按**实际经过时间 + 位移**判断，不数样本。
+                    # 2 s 窗口仍没接近记一次，连续两次才停。预期前进位移按机载
+                    # TELEOP_XY_SPEED（示例 0.4 m/s）算（斜向取 /√2），不用控制台 1.6。
+                    # 远距 1 px 框宽误差会被放大成较大距离误差：用 1.5σ 上界判断，
+                    # 50 m 附近不会因几像素抖动误停；近距离/不前进时仍能停。
+                    now = time.monotonic()
+                    centering = False
+                    if live and moving and watchdog and sender is not None \
+                            and sender.p_sent and sender.echo_seen and ok and wpx > 0:
                         w_hist.append((now, wpx))
-                        w_hist = [x for x in w_hist if now - x[0] <= 3.0]
-                        # 2026-12-30：纯查看（moving=False）没有自动前进，不用“3 秒框宽没涨”看门狗；
-                        # 只有真飞自动注入 W 时才检查，避免人工走慢/停一下就被判停。
-                        if live and moving and watchdog and len(w_hist) >= 8 and w_hist[0][1] > 0:
-                            grow = (wpx - w_hist[0][1]) / w_hist[0][1]
-                            if grow < 0.03:
-                                reason = "3 秒内框宽没变大（%.1f%%）→ 可能没在接近，先停" % (grow * 100)
-                                break
+                        w_hist = [x for x in w_hist if now - x[0] <= 8.0]
+                        base = next((x for x in w_hist if now - x[0] >= 2.0), None)
+                        if base is not None and base[1] > 0:
+                            dt = now - base[0]
+                            d0 = F_PX * WIN_M / max(1.0, base[1])
+                            d1 = F_PX * WIN_M / max(1.0, wpx)
+                            moved = d0 - d1
+                            comp = float(flight.teleop_xy_speed)
+                            if sender.side in (",", "."):
+                                comp /= math.sqrt(2.0)
+                            expect = comp * dt
+                            sigma = (d1 * d1) / max(1.0, F_PX * WIN_M)  # 1 px 框宽误差
+                            upper = moved + 1.5 * sigma
+                            if expect > 0.05 and upper < 0.30 * expect:
+                                stall["n"] += 1
+                                if stall["n"] >= 2:
+                                    reason = (
+                                        "%.1f s 内估距最多近了 %.2f m（含框宽误差；按机载 %.2f m/s "
+                                        "预期约 %.2f m）→ 连续两次可能没在接近，先停发" %
+                                        (dt, upper, comp, expect))
+                                    break
+                            else:
+                                stall["n"] = 0
+                    else:
+                        w_hist = []
+                        stall["n"] = 0
                     push_advice(ms={"total": round(r["ms"], 1)},
-                                text=("对准中" if centering else "接近中") + " %.0f px" % wpx
-                                + ("（光流）" if (ok and tsrc == "flow") else ""),
+                                text=("接近中 %.0f px" % wpx)
+                                + ("（光流）" if (ok and tsrc == "flow") else "")
+                                + (" 侧向:%s" % sender.side if (sender is not None and sender.side) else ""),
                                 track_state=("live" if ok else "coast"))
                     if pushed % 10 == 0:
-                        print("▌   %s  单窗宽 %5.0f px  估距 %5.1f m"
-                              % (tag, wpx, tr.dist_m()), flush=True)
+                        print("▌   %s  单窗宽 %5.0f px  估距 %5.1f m%s"
+                              % (tag, wpx, F_PX * WIN_M / max(1.0, wpx),
+                                 ("  方向 %s" % sender.side) if (sender is not None and sender.side) else ""),
+                              flush=True)
                     pushed += 1
             finally:
-                stop_evt.set()
-                if th is not None:
-                    th.join(timeout=0.5)
-                if moving:
-                    time.sleep(DEADMAN)       # 松手，让它停住
-            print("▌ 自动接近停止：%s；最后单窗宽 %.0f px，估距 %.1f m"
-                  % (reason, tr.window_width_px(), tr.dist_m()), flush=True)
+                pump.stop()
+                pump.join(0.2)
+                if sender is not None:
+                    if moving and not o_ctl.get("stop_sent"):
+                        p_was = sender.p_sent
+                        sender.request_stop(send_space=True, reason="o_end")
+                        if p_was:
+                            st["far_space_t"] = time.time()
+                    sender.stop()
+                    st["far_stop_needed"] = bool(moving and sender.p_sent
+                                                 and not o_ctl.get("no_t"))
+                else:
+                    st["far_stop_needed"] = False
+            try:
+                _wlast = float(tr.window_width_px())
+                _dlast = tr.dist_m()
+            except Exception:
+                _wlast, _dlast = 0.0, 0.0
+            print("▌ O 停止：%s；最后单窗宽 %.0f px，估距 %.1f m%s"
+                  % (reason, _wlast, _dlast,
+                     ("；p 已发一次，方向共 %d 次，启用回显=%s"
+                      % (sender.send_count, sender.echo_seen)) if sender is not None else ""),
+                  flush=True)
             try:
                 push_advice(ms={}, text=("已停止：%s" % reason)[:30], track_state="stop")
             except Exception:
                 pass
-            if ("观察位" in reason) or ("盲走" in reason):
-                print("▌   ★ 已到观察位：按 T 交接给文豪（之后由他用右目+位姿复核窗心/法向）", flush=True)
+            if "观察位" in reason:
+                print("▌   ★ 已到观察位：已停方向发送；请确认停稳后按 T 交接"
+                      "（若已发空格，会先等停稳回显再单发 t）", flush=True)
+            elif moving and sender is not None and sender.p_sent:
+                print("▌   远距已停发；可接管/检查回显。若要交接，按 T（先等停稳确认再单发 t）",
+                      flush=True)
             continue
         # ---- 离线换帧 ----
-        if k == "n" and not live:
+        if kl == "n" and not live:
             st["idx"] = (st["idx"] + 1) % len(offline_frames)
             st["frame"] = offline_frames[st["idx"]][1]["clean"]
             print("▌ 换到 %s" % offline_frames[st["idx"]][0], flush=True)
             continue
-        if k == "[" and not live:
+        if kl == "[" and not live:
             st["idx"] = (st["idx"] - 1) % len(offline_frames)
             st["frame"] = offline_frames[st["idx"]][1]["clean"]
             print("▌ 换到 %s" % offline_frames[st["idx"]][0], flush=True)
             continue
-        # ---- T：交接给文豪（他之后用数字选点，我们必须立刻让出数字键）----
-        if k == "t":
-            if live and k != "?":
-                flight.send(k)
-            st.update({"cands": None, "tracker": None, "sel": None, "handoff": True})
-            if moving:
-                print("\n▌ T 已转发 → 数字键交给飞机 / 文豪（选点 / y <轨迹ID>）；我们的候选已清空",
+        # ---- T：停发/停稳确认 → 单发 t → 等宿主进入窗户流程后才清选择 ----
+        if kl == "t":
+            if st.get("handoff_pending"):
+                print("\n▌ T 正在等待停稳/宿主确认（未确认前保留远距选择）；请稍候", flush=True)
+                continue
+            if live and moving and flight.window_mode and not flight.far_ready:
+                print("\n▌ 窗户模式当前不在手动段/[仅联调]（stage=%s）—— 不发 T；"
+                      "等回到 [窗户] 手动 后重试" % flight.stage, flush=True)
+                continue
+            if not (live and moving):
+                # 离线演练 / 纯查看：不注入、没有宿主；只做本地模拟清空
+                _clear_far_selection("已交接 T（离线/纯查看，不注入）")
+                print("\n▌ T：离线/纯查看不注入（没有宿主确认）；本地演示候选已清空",
                       flush=True)
-                print("▌   → 窗户流程：笔记本新起的 B 窗口「Window inspection - LIVE」显示文豪近端框；"
-                      "SELECT 时用鼠标点击目标窗格内部（或按数字 1/2.. 等价点窗格中心）；"
-                      "READY 后按 K + 回车确认；H 可选把文豪画面也叠到网页（默认关）", flush=True)
-                print("▌   → 接下来看飞机回显的提示（会打印在这里）：", flush=True)
-                print("▌      巡逻：『[巡逻] 前往 P1 / P1 扫视 x/8』", flush=True)
-                print("▌      发现红点 → 飞机打印『发现红点…请输 y 后回车』→ 输 y + 回车确认"
-                      "（y <ID> 指定）/ n + 回车继续", flush=True)
-                print("▌      M 暂停回手动 · N 直接进模式 · L 降落 · X 停桨 · G 冲刺确认", flush=True)
-                print("▌      若打印『这一次放弃：请在起飞点 A … 悬停』→ 还没到 A 或没停稳，"
-                      "稳住再按 T", flush=True)
-            else:
-                print("\n▌ T 已转发（**dry-run**）—— 远端是 cat，不会真的开始巡逻，也没有飞机提示；"
-                      "我们的候选已清空", flush=True)
-                print("▌   → 要看飞机提示 / 真巡逻：用菜单 4 → 2（真动，--allow-move）", flush=True)
-            try:                              # 把画面上的编号也清掉，免得和文豪的序号混
-                _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
-                          if st["frame"] is not None else (1920, 1080))
-                write_advice_yolo([], None, merge, None, None, _w, _h,
-                                  text="已交接 T（数字键交给飞机/文豪）")
-            except Exception:
-                pass
+                continue
+            soon = time.time()
+            need_stop = bool(st.get("far_stop_needed"))
+            confirmed = bool(float(st.get("far_space_t", 0)) > 0
+                             and flight.far_stopped_t >= float(st.get("far_space_t", 0)) - 0.05)
+            if need_stop and not confirmed:
+                st["handoff_pending"] = True
+                st["t_phase"] = "stop_wait"
+                st["t_stop_wait_deadline"] = soon + 1.5
+                if float(st.get("far_space_t", 0)) > 0:
+                    st["t_stop_wait_from"] = float(st["far_space_t"])
+                    print("\n▌ T：此前已发过空格，正在等『远距已停发/stop』回显；"
+                          "确认停稳后再单发 t（不重复发空格）", flush=True)
+                else:
+                    flight.send(" ")            # 单独一次空格；不带 t
+                    st["far_space_t"] = time.time()
+                    st["t_stop_wait_from"] = st["far_space_t"]
+                    print("\n▌ T：先停发送线程、发一次空格；等停稳回显后再单独发 t", flush=True)
+                continue
+            # 远距从未启动，或空格后的停稳已确认：允许直接单发 t（直接测近端也走这里）
+            st.update({"handoff_pending": True, "t_phase": "handoff_wait",
+                       "t_sent_t": soon})
+            flight.send("t")
+            print("\n▌ T 已单独发 t；等待宿主进入窗户流程。确认前保留远距选择、"
+                  "不再发方向；失败不会自动恢复前进", flush=True)
             continue
         # ---- G：窗户救援（转发后同样清空）----
-        if k == "g":
-            if live and k != "?":
-                flight.send(k)
+        if kl == "g":
+            _send_key(k)
             st.update({"cands": None, "tracker": None, "sel": None, "handoff": True})
             if moving:
                 print("\n▌ G 已转发（窗户救援）；我们的候选已清空", flush=True)
@@ -1287,11 +1686,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 pass
             continue
         # ---- 其余：一律透传 ----
-        if live and k and k != "?":
-            flight.send(k)
-            if (not moving) and k in ("l", "x", "m", "v"):
+        _send_key(k)
+        if live and (not moving) and kl in ("l", "x", "m", "v"):
                 _hint = {"l": "L 降落", "x": "X 停桨", "m": "M 暂停", "v": "V 重设巡逻 A"}
-                print("▌ dry-run：%s 只是回显（没有飞机任务，不会真的生效）" % _hint[k],
+                print("▌ dry-run：%s 只是回显（没有飞机任务，不会真的生效）" % _hint[kl],
                       flush=True)
 
 
@@ -1309,17 +1707,18 @@ def main():
     ap.add_argument("--merge-gap", type=float, default=0.15)
     ap.add_argument("--no-merge", action="store_true",
                     help="关闭「合并窗组」（默认开）")
-    ap.add_argument("--stop-m", type=float, default=10.0,
-                    help="交接观察位(米)：到这么近就自动停并提示按 T（默认 10 m ≈ 单窗宽 235 px；文豪交接区间 7–10 m）")
-    ap.add_argument("--blind-push", type=float, default=2.0,
-                    help="跟丢时按最后估距盲走的上限(米)；0=关闭。默认 2.0")
+    ap.add_argument("--stop-m", type=float, default=8.5,
+                    help="交接观察位(米，单窗宽估算)：默认 8.5（约 276 px @ 单窗 1.5 m）。"
+                         "联排窗合框/实际垂距需现场核对；停靠前由机载双目复核")
+    ap.add_argument("--blind-push", type=float, default=0.0,
+                    help="已废弃：窗户新协议不再在判丢后盲走；保留参数仅为兼容旧命令")
     ap.add_argument("--auto-center", action="store_true",
-                    help="O 自动接近时先对准：用 Q/E 转向、R/F 升降把目标拉回画面中心再 W；"
-                         "默认关（关=只发 W）。仅真飞 --allow-move 手动段生效")
+                    help="已废弃：窗户新协议由机载按 , / . 保持高度/航向并平滑切向，"
+                         "控制台不再补发 Q/E/R/F")
     ap.add_argument("--no-watchdog", dest="watchdog", action="store_false",
-                    help="关掉「3 秒框宽没变大就停」的看门狗（默认开）")
-    ap.add_argument("--max-approach-s", type=float, default=30.0,
-                    help="自动接近最长秒数（默认 30；1.6 m/s ≈ 48 m）")
+                    help="关掉「按实际经过时间+位移判断没在接近就停发」的看门狗（默认开）")
+    ap.add_argument("--max-approach-s", type=float, default=300.0,
+                    help="O 最长秒数：真机/纯查看固定 300（与机载共用时限一致）；仅离线回放可调小")
     ap.add_argument("--offline-video", default=None, help="离线素材：mp4（仿真/录像）")
     ap.add_argument("--offline-step", type=int, default=1, help="离线取帧步长")
     ap.add_argument("--remote-cmd", default=None,
@@ -1425,19 +1824,20 @@ def main():
             if k is None:
                 time.sleep(0.01)
                 continue
+            kl = k.lower() if isinstance(k, str) else k
             # ── Esc：退出控制台（不用 Q，Q 在手动段是左转）──────────────
-            if k == "\x1b":
+            if kl == "\x1b":
                 print("\n▌ 退出控制台（飞机保持当前状态，不会降落）")
                 break
             # ── I：问一次（任何阶段都安全；取图+推理都在后台线程，不卡键盘）──────
-            if k == "i":
+            if kl == "i":
                 if adv.busy:
                     print("\n▌ 上一问还没回来，等它", flush=True)
                     continue
                 adv.ask_async(lambda: grab_frame(live, offline, idx))
                 continue
             # ── U：执行一步（只在手动段允许）────────────────────────────
-            if k == "u":
+            if kl == "u":
                 if not adv.advice or adv.advice.get("state") != "ok":
                     print("\n▌ 还没有可用建议 —— 先按 I", flush=True)
                     continue
@@ -1468,22 +1868,22 @@ def main():
                     adv.advice = None
                 else:
                     # 把打断注入的那个键照常处理掉（Esc 退出 / X 停桨 / L 降落 / 其它透传）
-                    if aborted == "\x1b":
+                    if isinstance(aborted, str) and aborted.lower() == "\x1b":
                         print("\n▌ 退出控制台（飞机保持当前状态，不会降落）")
                         break
                     adv.advice = None
                     if live and aborted and aborted != "?":
-                        flight.send(aborted)
+                        flight.send(_outgoing_char(aborted, flight.shortcut_mode))
                         print("▌    已转发 %r" % aborted, flush=True)
                 continue
             # ── N：桌面演练换帧 ────────────────────────────────────────
-            if k == "n" and not live:
+            if kl == "n" and not live:
                 idx = (idx + 1) % len(offline)
                 print("▌ 换到 帧%d" % offline[idx][0], flush=True)
                 continue
             # ── 其余键：**一律透传**（含 Y / Enter / C / Q / 数字）────────
             if live and k and k != "?":
-                flight.send(k)
+                flight.send(_outgoing_char(k, flight.shortcut_mode))
     except KeyboardInterrupt:
         pass
     finally:

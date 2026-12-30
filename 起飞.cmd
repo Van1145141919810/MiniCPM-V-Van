@@ -30,7 +30,7 @@ cls
 call :probe
 echo.
 echo  ============================================================
-echo    起飞助手   窗户检测 / MicoVIO（UAV_window 007217dc）
+echo    起飞助手   窗户检测 / MicoVIO（UAV_window 6732663a，窗户链路 8d09c340）
 echo  ============================================================
 echo     笔记本 %GCSIP%        飞机 192.168.2.20
 echo     现在在跑： 网页隧道 %P8080%   检测隧道 %P5568%   远距图 %P8091%   远距YOLO %P8098%
@@ -43,7 +43,7 @@ echo   【二、飞之前】
 echo     3  静态自检      本地插件预热 + 机载 dry-run（不解锁、不发设定点）
 echo.
 echo   【三、飞】
-echo     4  起飞          1 普通 A 终端 / 2 远距控制台 / 3 远距控制台+自动对准（先按 2 准备、网页生成 ~/fly.sh）
+echo     4  起飞          1 普通 A 终端 / 2 远距控制台（新协议 p + , / .）/ 3 旧自动对准（已废弃，等同 2）
 echo.
 echo   【四、看】
 echo     C  纯查看       只开识别（不跑 ~/fly.sh、不解锁、不发设定点）：OLD FAR 独立窗口=我的远距框，B 窗口=文豪近端框/点选
@@ -97,8 +97,8 @@ echo    OK  ping 通（本机 %GCSIP% --^> 飞机 192.168.2.20）
 if errorlevel 1 goto nossh
 echo.
 echo  ========== 2. 飞机端 UAV_window ==========
-%SSH% "if [ -d ~/UAV_micovio ]; then cd ~/UAV_micovio && echo    OK ~/UAV_micovio && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_micovio（需与笔记本同为 007217dc）; fi"
-echo    期望版本：007217dc（feat/window-localization，含 MicoVIO + 窗户入口）
+%SSH% "if [ -d ~/UAV_micovio ]; then cd ~/UAV_micovio && echo    OK ~/UAV_micovio && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_micovio（需与笔记本同为 6732663a）; fi"
+echo    期望版本：6732663a（feat/window-localization；窗户链路指纹 8d09c340d1b5f2ef）
 echo    注意：新流程用 MicoVIO 做 XYZ；准备时 start_all 会自动停止原生 VINS 和旧控制节点，不再检查 VINS / free_setpoints。
 echo.
 echo  ========== 3. 本地 UAV_window / 插件 / Python ==========
@@ -151,7 +151,7 @@ echo  [1/4] 飞机端拉起 UAV_window（窗户 + micovio）
 echo        会停止原生 VINS 和竞争的原厂规划控制节点；不改飞控参数。
 %SSH% "cd ~/UAV_micovio && bash scripts/start_all.sh --gcs %GCSIP% --target window --localization micovio -y"
 if errorlevel 1 (
-  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_micovio 版本 007217dc、UART2=921600）
+  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_micovio 版本 6732663a、UART2=921600）
   pause & goto menu
 )
 echo.
@@ -165,7 +165,8 @@ start "笔记本窗户检测 - 文豪B + 旧远距" /min cmd /c "%~dp0start_gcs_window.bat"
 echo    已启动（GPU venv_yolo）：B 窗口「Window inspection - LIVE」= 文豪近端框/鼠标点选；
 echo                       独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框/实时跟踪（网页 8080 仍作备份）。
 call "%~dp0start_yolo.bat"
-echo    远距 YOLO 8098 已起/复用；新窗户 GCS 同时提供 8091 左目快照给旧 fly_console I/U/O。
+echo    远距 YOLO 8098 已起/复用；8091 给 YOLO/KLT 提供 /raw.jpg 无叠框校正左目 + 帧号/采集时间/帧龄。
+echo    （/snapshot.jpg 仍是给人看的合成画面，网页 8080 用；两者取自同一帧快照）
 timeout /t 5 /nobreak >nul
 echo.
 echo  [4/4] 打开网页
@@ -175,13 +176,17 @@ echo  ============================================================
 echo   起好了。按顺序做：
 echo     1. 网页「起飞配置」选「窗户」、定位源「micovio」、模式先选 check（拆桨联调）
 echo        或核对后切 drive；核对 4 m 停靠/高度/限制，预览并生成 ~/fly.sh。
-echo     2. 回到本菜单按 4：check 可用 1（A 终端）或 2（旧控制台，仅联调 T/点选/K，不注入 O）；真飞选 2（或 3 带自动对准）
-echo        远距：I 检测（top20）-> 选号(1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20) -> U 环视 / O 到 10m -> T 交接
-echo     3. 交接后按新流程：T/已交接 -> 笔记本检测画面 SELECT 点击目标大窗 -> 回 A 等 READY。
-echo     4. 按 K 后 1.5 秒内回车确认；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
-echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
-echo     （OLD FAR 独立窗口 = 旧远距框（I 候选；O 实时跟踪框；T 后清空）；B 窗口 = 文豪近端画面；网页为备份）
-echo     （T 交接后：在 B 窗口 SELECT 用鼠标点击目标窗格（或按数字 1/2..）；READY 后 A 按 K + 回车确认）
+echo     2. 回到本菜单按 4：check 用 2（控制台看到「[仅联调]」后 O 只发 p/,/./ 预览，不发设定点）；
+echo        真飞用 2，先确认 ~/fly.sh 的 WINDOW_LIVE=drive 并输入大写 FLY。3 已废弃，等同 2。
+echo     3. 远距：I 检测(top20) -^> 选号(1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20)
+echo        -^> O：新帧确认后发一次 p + 首个方向，之后每拍只发 ,左前 / /正前 / .右前（约20 Hz）；
+echo        不再补 W / QE / RF；U 在窗户模式停用。到单窗宽约 276px≈8.5m 停发并空格（只是估算，现场看垂距）。
+echo     4. O 中按 T 只打断远距（发一次空格，不发 t）；停稳回显出现后再按 T，才单独发 t；看到
+echo        「[gate] * T -^> 开始找窗...」后才清远距选择。失败保留选择、不自动恢复前进。
+echo     5. 交接后：B 窗口 SELECT 用鼠标点单格（数字 1.. 为备用，绑定所见帧 seq；对不上会提示重选），
+echo        回 A 等 READY -^> 按 K 后 1.5 秒内回车；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
+echo     6. 飞手独立遥控接管；飞完落地后按 5 收尾。
+echo     （OLD FAR 独立窗口=旧远距框；B 窗口=文豪近端画面；网页为备份；O 最长 300s，真飞/纯查看一致）
 echo  ============================================================
 echo.
 pause & goto menu
@@ -218,13 +223,15 @@ call :openweb_no_tunnel
 echo.
 echo  ============================================================
 echo   已起。怎么看：
-echo     - 独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框：按 I 出候选（top20）；选号后其它候选消失，只留绿色跟踪框；按 O 才持续更新（纯查看不发 W；绿/橙/红）；T 后清空
+echo     - 独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框：按 I 出候选（top20）；选号后其它候选消失，只留绿色跟踪框；按 O 才持续更新（纯查看不发控制键；绿/橙/红）；T 后清空
 echo     - 笔记本新起的 B 窗口「Window inspection - LIVE」= 文豪近端框/编号和虚线；SELECT 时鼠标点目标窗格
 echo     - 网页 8080「识别画面」仍显示同一旧远距层（备份；可改 ≤10 张/秒）；H 可选把文豪画面叠到网页（默认关）
-echo     - 纯查看不解锁、不发设定点；O 只跟踪显示（无看门狗、最长 60s），到单窗宽 235px≈10m 停；重复按 O 不打断
+echo     - 纯查看不解锁、不发设定点；O 只跟踪显示（最长 300s），按单窗宽约 276px≈8.5m 停；重复按 O 不打断
+echo       （8.5m/276px 仅是单窗宽估算；合框/联排窗需现场核对，停靠前由机载双目复核）
+echo     - L/X 立即透传（不等取图/推理）；O 中按其它接管键先撤销自动输出再转发，之后不补发旧方向
 echo     - 选号：1-9=#1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20；请选干净、较大、无遮挡的窗
 echo     - 要演示 T→SELECT→K 或真飞：先按 5 收尾，切 MANUAL 按 2（start_all）→
-echo       网页生成 check 版 ~/fly.sh → 按 4 选 1（A 终端）或 2（远距控制台）；
+echo       网页生成 check 版 ~/fly.sh → 按 4 选 2（控制台，见到 [仅联调] 才本地 O）；
 echo       交接后在 B 窗口 SELECT 鼠标点目标窗格（或按数字 1/2..），READY 后 K + 回车。
 echo  ============================================================
 echo.
@@ -331,20 +338,21 @@ echo      3) 手上有独立遥控器，随时能接管
 echo      4) 飞手确认场地净空；实飞不要在 tmux/后台/重定向里跑
 echo.
 echo    1 = 普通 A 终端：进入后自己输入 ~/fly.sh；check 拆桨联调用它。
-echo    2 = 远距 I/U/O 控制台：旧 fly_console.py --live --allow-move，跑新 ~/fly.sh；
+echo    2 = 远距控制台：fly_console.py --live --allow-move，跑新 ~/fly.sh；
 echo        独立窗口「OLD FAR」显示旧远距框/实时跟踪（光流兜底、ROI 检测、top20）；
-echo        I 单帧检测(top20) / 选号(1-9,0,#Shift) / B 合并 / U 环视 / O 到 10m(235px) / T 交接。
-echo        选号后其它候选消失，只留绿色跟踪框；按 O 才每帧持续更新（真飞注入 W；不按 O 框不动）。
-echo        O 只在飞机回显「[窗户] 手动」后注入 W（ROI 检测+定时全图+光流）；看门狗在真飞仍开启。
-echo        它仍从 8091 取左目图做检测、用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
-echo    3 = 同 2，但 O 带自动对准（--auto-center）：偏离中心时先 Q/E 转向 + R/F 升降纠偏，对好再 W；
-echo        分时注入（远端每批只认一个移动键），未实飞验证，首次建议用 2 手动对准。
-echo        L/X 随时生效：O/U 注入时任何按键先停注入再转发；不要拔 SSH 或关控制台。
+echo        I 单帧检测(top20) / 选号(1-9,0,#Shift) / B 合并 / U（窗户模式停用）/ O 连续跟踪。
+echo        选号后其它候选消失，只留绿色跟踪框；按 O 才每帧持续更新；不按 O 框不动。
+echo        O：先用新帧确认目标，发一次 p + 首个方向，之后 20 Hz 只发 , / .（左前/正前/右前）；
+echo        不再发 W/QE/RF，也不在丢跟踪后盲走。只在 drive「[窗户] 手动」或 check「[仅联调]」生效。
+echo        停止/危险：L/X 立即透传；空格/M/WASD 等先撤销自动方向再转发；T 处理见上。
+echo        检测输入用 8091 /raw.jpg（无叠框左图+帧号+帧龄），不再用合成 /snapshot.jpg；旧 YOLO 8098。
+echo    3 = 已废弃的旧自动对准入口，等同 2；新协议由机载负责保持高度/航向和平滑切向。
+echo        L/X 随时生效：O 注入时任何按键先停注入再转发；不要拔 SSH 或关控制台。
 echo    A 终端端口转发已在菜单 2 的后台隧道里；实飞不要在 tmux/后台/重定向里跑。
 echo  ============================================================
 echo    1 = 普通 A 终端（check/近端；进入后自己输入 ~/fly.sh）
-echo    2 = 远距 I/U/O 控制台（真飞；只发 W，方向靠手动对准；需确认当前 ~/fly.sh 是 drive 并输入大写 FLY）
-echo    3 = 远距 I/U/O 控制台 + O 自动对准（Q/E 转向、R/F 升降纠偏；未实飞验证）
+echo    2 = 远距控制台（真飞：新协议 p+ , / .；需确认 ~/fly.sh 是 drive 并输入大写 FLY）
+echo    3 = 旧自动对准入口（已废弃，等同 2；不再发 Q/E/R/F）
 echo  ============================================================
 set "DM="
 set /p DM=  选 1 / 2 / 3（直接回车 = 1）:
@@ -362,8 +370,9 @@ call :stack_check
 call :check_fly
 start "起飞 - 远距 I/U/O（新 host）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
 echo.
-echo    远距 I/U/O 控制台已弹出（内部跑新 ~/fly.sh）；按提示输入大写 FLY。
-echo    OLD FAR 窗口看旧框/跟踪；I 候选 top20、O 到 10m(235px) 后按 T 交接；
+echo    远距控制台已弹出（内部跑新 ~/fly.sh）；按提示输入大写 FLY。
+echo    OLD FAR 看框/跟踪；I 候选 top20 -^> 选号 -^> O：p+, / .（约20Hz、最长300s、约8.5m停发）；
+echo    O 中 T 只打断（发空格），停稳后再按 T 才单发 t；看到宿主接受行后才清选择。
 echo    交接后在 B 窗口 SELECT 鼠标点目标窗格 → READY 后 K+回车；K/回车/M/J/L/X 都透传。
 echo.
 pause & goto menu
@@ -371,11 +380,10 @@ pause & goto menu
 :fly_move_center
 call :stack_check
 call :check_fly
-start "起飞 - 远距 I/U/O（自动对准）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move --auto-center
+start "起飞 - 远距控制台（兼容入口）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
 echo.
-echo    远距 I/U/O 控制台（--auto-center）已弹出；按提示输入大写 FLY。
-echo    O：偏离中心 >12%% 画面时暂停 W，先 Q/E 转向或 R/F 升降把窗拉回中心再 W。
-echo    仅自动转向+升降（不做 A/D 平移）；任何键仍先停注入再透传。
+echo    远距控制台（旧自动对准入口，已废弃）已弹出；行为同 2，按提示输入大写 FLY。
+echo    新协议由机载按 , / . 保持高度/航向和平滑切向；控制台不再补发 Q/E/R/F。
 echo.
 pause & goto menu
 
