@@ -243,6 +243,14 @@ if errorlevel 1 (
   echo    x 检查失败：按上面提示处理
   pause & goto menu
 )
+set "HH=%~dp0..\_ref\UAV_window_handheld"
+set "PLUG=%~dp0..\window_plugin_e51\inspection.py"
+if not exist "%HH%\window_handheld.py" (echo    x 找不到 %HH%\window_handheld.py & pause & goto menu)
+if not exist "%PLUG%" (echo    x 找不到巡检插件 %PLUG% & pause & goto menu)
+if not exist "%~dp0..\MiniCPM-V\src\mcpv\tracker_adv.py" (echo    x 找不到 WINDOW_FAR_SRC 的 tracker_adv.py & pause & goto menu)
+echo  [1b] 同步本机慢机兼容的 window_handheld.py 到飞机（保持双端版本一致）
+scp -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 "%HH%\window_handheld.py" visbot@192.168.2.20:~/UAV_micovio/window_handheld.py
+if errorlevel 1 (echo    x 同步 window_handheld.py 失败（飞机 SSH 不通？） & pause & goto menu)
 echo.
 echo  [2/5] 停当前纯查看（本地 GCS/控制台/隧道 + 飞机旧图传/网页监控）
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*window_handheld*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
@@ -259,15 +267,14 @@ echo     机载采集窗口已弹出；等它显示「等候笔记本连接」...
 timeout /t 7 /nobreak >nul
 echo.
 echo  [4/5] 笔记本：文豪手持地面端（--full 全程；新窗口 B）
-set "HH=%~dp0..\_ref\UAV_window_handheld"
-set "PLUG=%~dp0..\window_plugin_e51\inspection.py"
-if not exist "%HH%\window_handheld.py" (echo    x 找不到 %HH%\window_handheld.py & pause & goto menu)
-if not exist "%PLUG%" (echo    x 找不到巡检插件 %PLUG% & pause & goto menu)
-if not exist "%~dp0..\MiniCPM-V\src\mcpv\tracker_adv.py" (echo    x 找不到 WINDOW_FAR_SRC 的 tracker_adv.py & pause & goto menu)
 set "GLASS_ENGINE=torch"
 set "GLASS_OVERLAP=1"
 set "GLASS_WEIGHT=%~dp0..\window_plugin_e51\yolo26_dsE1280.pt"
 set "GLASS_LSD_REFIT=0"
+rem 慢机兼容（本机 plugin+trial 约 0.6~0.8s/帧）：放宽他 0.5s 帧间隔/1.2s 统计窗；只用于本机流程验证
+set "WINDOW_HANDHELD_SLOW=1"
+rem 只保留巡检组能用的分数(≥0.10)：HIGH≥0.20、LOW 0.10~0.20；丢弃极低分噪声，减少宿主处理量
+set "GLASS_CONF_FLOOR=0.10"
 set "PYTHONPATH=%HH%"
 set "WINDOW_FAR_SRC=%~dp0..\MiniCPM-V\src\mcpv"
 start "文豪手持 - 选窗/双目/试算(只读)" /D "%HH%" cmd /k %PYW% window_handheld.py ground --live --full --window-width 1.5 --plugin %PLUG%
