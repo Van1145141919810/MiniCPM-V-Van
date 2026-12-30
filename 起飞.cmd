@@ -193,20 +193,22 @@ echo.
 echo  [1/5] 飞机端：窗户桥 + 网页监控（没在跑才起）
 %SSH% "source /opt/ros/noetic/setup.bash; source /home/visbot/ros_ws/devel/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; cd ~/UAV_micovio; if pgrep -f '^python3 .*window_live.py air --live' >/dev/null 2>&1; then echo    OK 窗户桥已在跑（复用）; else nohup python3 -u window_live.py air --live > /tmp/window_view.log 2>&1 & sleep 2; echo    已起窗户桥（后台等待 5568）; fi; if pgrep -f '^python3 .*flight_monitor.py' >/dev/null 2>&1; then echo    OK 网页监控已在跑（复用）; else nohup python3 -u flight_monitor.py > /tmp/flight_monitor_view.log 2>&1 & sleep 2; echo    已起网页监控（8080）; fi"
 echo.
-echo  [2/5] 笔记本 SSH 隧道（8080 网页 + 5568 检测）
+echo  [2/5] 停旧的本机 GCS（避免 tunnel 重启时把它打断）
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+echo.
+echo  [3/5] 笔记本 SSH 隧道（8080 网页 + 5568 检测）
 call :tunnel
 echo.
-echo  [3/5] 笔记本新窗户 GCS（无 B 窗口，画面进 8091 网页）+ 远距 YOLO 8098
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+echo  [4/5] 笔记本新窗户 GCS（无 B 窗口，画面进 8091 网页）+ 远距 YOLO 8098
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
 start "笔记本窗户检测 - 纯查看（不飞）" /min cmd /c "%~dp0start_gcs_window.bat"
 call "%~dp0start_yolo.bat"
 timeout /t 3 /nobreak >nul
 echo.
-echo  [4/5] 旧远距控制台纯查看（--live，不加 --allow-move：不跑 ~/fly.sh、不注入）
+echo  [5/5] 旧远距控制台纯查看（--live，不加 --allow-move：不跑 ~/fly.sh、不注入）
 start "远距 I/U/O 纯查看（不飞）" cmd /k "%PY%" scripts\fly_console.py --live
 echo.
-echo  [5/5] 打开网页 8080
+echo  打开网页 8080
 call :openweb_no_tunnel
 echo.
 echo  ============================================================

@@ -104,7 +104,15 @@ class _Snapshot:
     def __init__(self):
         self.lock = threading.Lock()
         self.left = None
-        self.jpeg = None
+        # 启动占位图：网页一加载就能拿到 200（不会显示"连不上"）；首帧到达后自动替换
+        try:
+            img = np.zeros((1080, 3840, 3), np.uint8)
+            cv2.putText(img, "waiting for window bridge 5568 ...", (1100, 540),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.6, (200, 200, 200), 3, cv2.LINE_AA)
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            self.jpeg = buf.tobytes() if ok else None
+        except Exception:
+            self.jpeg = None
 
     def update(self, left):
         try:
@@ -297,7 +305,14 @@ def main():
     print("[far-snapshot] http://127.0.0.1:%d/snapshot.jpg (网页识别画面；无 B 窗口)" % args.port,
           flush=True)
     try:
-        wl.ground(args.plugin)
+        # 5568 隧道重启/瞬断时自动重连（aircraft 侧 window_live 会接受新连接，原授权作废需重开任务）
+        while True:
+            try:
+                wl.ground(args.plugin)
+                break
+            except (ConnectionError, OSError, EOFError) as exc:
+                print("[far] 5568 连接断开/失败，1.5 s 后自动重连: %r" % (exc,), flush=True)
+                time.sleep(1.5)
     finally:
         httpd.shutdown()
 
