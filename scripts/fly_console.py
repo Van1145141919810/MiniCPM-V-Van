@@ -1100,6 +1100,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 flow.reset(gray, tuple(tr.box))
                             except Exception:
                                 pass
+                            if tr.lost:          # 光流框触发“持续缩小/跟错”判据时同样停
+                                ok = False
                         else:
                             flow_run = 0
                     wpx = tr.window_width_px()
