@@ -29,7 +29,7 @@ cls
 call :probe
 echo.
 echo  ============================================================
-echo    起飞助手   窗户检测 / MicoVIO（UAV_window b61e354）
+echo    起飞助手   窗户检测 / MicoVIO（UAV_window 007217dc）
 echo  ============================================================
 echo     笔记本 %GCSIP%        飞机 192.168.2.20
 echo     现在在跑： 网页隧道 %P8080%   检测隧道 %P5568%
@@ -92,8 +92,8 @@ echo    OK  ping 通（本机 %GCSIP% --^> 飞机 192.168.2.20）
 if errorlevel 1 goto nossh
 echo.
 echo  ========== 2. 飞机端 UAV_window ==========
-%SSH% "if [ -d ~/UAV_window ]; then cd ~/UAV_window && echo    OK ~/UAV_window && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_window（需与笔记本同为 b61e354）; fi"
-echo    期望版本：b61e354（feat/window-localization，含 MicoVIO + 窗户入口）
+%SSH% "if [ -d ~/UAV_window ]; then cd ~/UAV_window && echo    OK ~/UAV_window && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_window（需与笔记本同为 007217dc）; fi"
+echo    期望版本：007217dc（feat/window-localization，含 MicoVIO + 窗户入口）
 echo    注意：新流程用 MicoVIO 做 XYZ；准备时 start_all 会自动停止原生 VINS 和旧控制节点，不再检查 VINS / free_setpoints。
 echo.
 echo  ========== 3. 本地 UAV_window / 插件 / Python ==========
@@ -144,7 +144,7 @@ echo  [1/4] 飞机端拉起 UAV_window（窗户 + micovio）
 echo        会停止原生 VINS 和竞争的原厂规划控制节点；不改飞控参数。
 %SSH% "cd ~/UAV_window && bash scripts/start_all.sh --gcs %GCSIP% --target window --localization micovio -y"
 if errorlevel 1 (
-  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_window 版本 b61e354、UART2=921600）
+  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_window 版本 007217dc、UART2=921600）
   pause & goto menu
 )
 echo.
