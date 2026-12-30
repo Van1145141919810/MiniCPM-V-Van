@@ -961,6 +961,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             stop_evt = threading.Event()
             flow = FlowTracker()
             flow_run = 0
+            yolo_miss = 0
             flow_cap = 8 if moving else 15   # 连续光流兜底帧上限，防长期漂移
             o_warned = [False]
             auto_center = bool(getattr(a, "auto_center", False))
@@ -1059,7 +1060,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     #   detect 线程没结束时 st["det_busy"]=True → 主循环的 I/B 不会并发用同一个 YOLO socket。
                     _ores = {}
                     st["det_busy"] = True
-                    use_full = (pushed % 10 == 0)   # 每 10 帧全图重锚，其余帧在预测框 ROI 内快检
+                    # 每 10 帧全图重锚；连续靠光流/coast 时提前全图重锚（低帧率时更稳）
+                    use_full = ((pushed % 10 == 0) or (flow_run >= 3) or (yolo_miss >= 3))
 
                     def _o_detect():
                         try:
@@ -1142,6 +1144,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 ok = False
                         else:
                             flow_run = 0
+                    # 记录“连续没有 YOLO 高分/低分匹配”的帧数（光流兜底不算 YOLO 命中）
+                    if ok and tsrc != "flow":
+                        yolo_miss = 0
+                    else:
+                        yolo_miss += 1
                     wpx = tr.window_width_px()
                     if not ok and tr.lost:
                         reason = getattr(tr, "reason", "") or (
