@@ -1311,6 +1311,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
              "round_wall": round_wall}
             revoke_cn = {
                 "tracking_invalid": "新帧跟踪无效/读框异常（已停发）",
+                "tracking_lost": "新帧跟踪失锁（已停发）",
                 "stale_observation": "超过 0.45 s 没有新的有效观测（已停发）",
                 "send_gap": "发送线程间隔 ≥0.3 s（已停发，不恢复）",
                 "no_enable_echo": "p 后未看到『远距已启用/start』回显（已停发，不重发 p）",
@@ -1570,10 +1571,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     if sender is not None:
                         try:
                             box_now = tr.box if ok else None
+                            lost_now = (not ok) and bool(getattr(tr, "lost", False))
                             sender.observe(
                                 meta.get("seq"), bool(ok),
                                 box_now, img.shape[1],
-                                source_age=float(meta.get("age") or 0.0))
+                                source_age=float(meta.get("age") or 0.0),
+                                lost=lost_now)
                         except Exception:
                             sender.revoke("observe_error")
                         if sender.revoked_reason:

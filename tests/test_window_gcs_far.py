@@ -467,13 +467,31 @@ class ConsumeClickTest(_Base):
         self.assertEqual(ret, [600, 200])
         self.assertFalse(self._click_exists())
 
-    def test_reject_old_seq_and_delete(self):
+    def test_reject_old_seq_beyond_short_drift_and_delete(self):
         state = _state(seq=5)
-        self._write_click(self._req(state, seq=4))
+        self._write_click(self._req(state, seq=4, t=time.time() - 2.0))
         ret, out = self._consume(state)
         self.assertIsNone(ret)
         self.assertFalse(self._click_exists())
         self.assertIn("画面已更新/窗格已变，请重看 B 窗口后重选", out)
+
+    def test_accept_one_frame_drift_when_layout_signature_same(self):
+        state = _state(seq=5)
+        self._write_click(self._req(state, seq=4))
+        ret, out = self._consume(state)
+        self.assertEqual(ret, [150, 200])
+        self.assertFalse(self._click_exists())
+        self.assertIn("请求帧 seq=4 已前进到 seq=5", out)
+
+    def test_reject_drift_without_signature(self):
+        state = _state(seq=5)
+        req = self._req(state, seq=4)
+        req.pop("panes_sig")
+        self._write_click(req)
+        ret, out = self._consume(state)
+        self.assertIsNone(ret)
+        self.assertFalse(self._click_exists())
+        self.assertIn("请重看 B 窗口后重选", out)
 
     def test_reject_panes_sig_mismatch_and_delete(self):
         state = _state(seq=5)
@@ -672,8 +690,8 @@ class StateAndWrapperTest(_Base):
             self.assertEqual(ret, ([150, 200], False))
             self.assertFalse(Path(WGF._CLICK).exists())
 
-            # request bound to the previous frame is rejected, deleted, never a neighbor click
-            state2 = _state(seq=24, t_cap=5.1)
+            # 下一帧窗格重排/签名变了：即使只差一帧也拒绝，绝不点邻格
+            state2 = _state(seq=24, t_cap=5.1, panes=[{"raw_quad": Q2}, {"raw_quad": Q1}])
             with open(WGF._CLICK, "w", encoding="utf-8") as fh:
                 json.dump(req, fh)
             ret, out = None, io.StringIO()

@@ -168,11 +168,11 @@ class FarSenderTest(unittest.TestCase):
         s.tick(now=0.2)
         self.assertEqual(sent, ["p/"])
 
-    def test_invalid_after_p_stops_and_never_resumes(self):
+    def test_invalid_box_after_p_stops_and_never_resumes(self):
         s, sent, _g = make()
         s.observe(1, True, Box.mid(), 1000, now=0.0)
         s.tick(now=0.0)
-        s.observe(2, False, None, 1000, now=0.05)
+        s.observe(2, True, None, 1000, now=0.05)   # ok 但读框坏，不能当偏差 0
         s.tick(now=0.05)
         self.assertEqual(s.revoked_reason, "tracking_invalid")
         n = len(sent)
@@ -180,6 +180,28 @@ class FarSenderTest(unittest.TestCase):
         s.tick(now=0.10)
         self.assertEqual(len(sent), n)
         self.assertEqual(s.revoked_reason, "tracking_invalid")
+
+    def test_lost_after_p_stops_immediately(self):
+        s, sent, _g = make()
+        s.observe(1, True, Box.mid(), 1000, now=0.0)
+        s.tick(now=0.0)
+        s.observe(2, False, None, 1000, now=0.05, lost=True)
+        s.tick(now=0.05)
+        self.assertEqual(s.revoked_reason, "tracking_lost")
+        n = len(sent)
+        s.tick(now=0.1)
+        self.assertEqual(len(sent), n)
+
+    def test_coast_keeps_last_direction_until_obs_stale(self):
+        s, sent, _g = make()
+        s.observe(1, True, Box.mid(), 1000, now=0.0)
+        s.tick(now=0.0)
+        self.assertTrue(s.observe(2, False, None, 1000, now=0.05))   # coast 不刷新
+        self.assertEqual(s.tick(now=0.20), "/")
+        self.assertEqual(s.revoked_reason, "")
+        self.assertEqual(s.observe(3, False, None, 1000, now=0.30), True)
+        s.tick(now=0.51)
+        self.assertEqual(s.revoked_reason, "stale_observation")
 
     def test_no_enable_echo_stops_without_resending_p(self):
         g = Gate(echo=False)

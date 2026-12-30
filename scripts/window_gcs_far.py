@@ -459,11 +459,14 @@ def _consume_click(state):
     """数字选窗备用通道：旧控制台在 SELECT 时按数字写 cpmv_click.json。
 
     请求必须绑定操作员看到的帧：{"pane": N, "seq": 画面 seq, "panes": 窗格数,
-    "panes_sig": 窗格签名, "t": 时间}。只有当前 state["seq"] 与 req["seq"] 相同、
-    stage==SELECT、active、窗格数与窗格签名都匹配时，才把当前 state 里第 N 个
-    窗格的中心作为“等价点击”返回；否则删除请求并提示重选（绝不点邻格）。
-    旧控制台若未带 panes_sig（只有 pane/seq/panes/t），在 seq 与窗格数都一致时
-    仍接受（同一 seq 即同一批窗格）；带了签名就必须一致。
+    "panes_sig": 窗格签名, "t": 时间}。
+    · 同一 seq：check active/stage/panes/签名后点击；
+    · seq 只前进了一小段时间（请求 ≤1 s），但当前窗格数量与签名完全一致：
+      说明操作员看到的那格和签名仍是同一个目标，按当前第 N 格点击（B 窗口每帧
+      更新，数字键从按下到下一帧通常会差 1 帧；严格 seq 相等会让备用通道几乎
+      永远失效）。签名不一致仍拒绝并提示重选，绝不按邻格。
+    · 旧控制台若未带 panes_sig（只有 pane/seq/panes/t），只在 seq 与窗格数都
+      一致时接受；seq 前进时不接受无签名请求。
     """
     req = _read_json(_CLICK)
     if not isinstance(req, dict):
@@ -489,8 +492,15 @@ def _consume_click(state):
             return reject()
         cur_seq = state.get("seq")
         req_seq = req.get("seq")
-        if cur_seq is None or req_seq is None or cur_seq != req_seq:
+        if cur_seq is None or req_seq is None:
             return reject()
+        exact = (cur_seq == req_seq)
+        if not exact:
+            # 允许 B 窗口前进一帧的短延迟，但必须有签名、请求要新鲜、序号只能前进
+            if (age > 1.0 or req.get("panes_sig") is None
+                    or not isinstance(cur_seq, int) or not isinstance(req_seq, int)
+                    or cur_seq < req_seq):
+                return reject()
         try:
             req_panes = int(req.get("panes"))
         except (TypeError, ValueError):
@@ -517,8 +527,13 @@ def _consume_click(state):
             _discard_click()
             return None
         _discard_click()
-        print("[far] 数字选窗：窗格 %d 点击回执 -> (%d,%d) seq=%s" % (n, cx, cy, cur_seq),
-              flush=True)
+        if exact:
+            print("[far] 数字选窗：窗格 %d 点击回执 -> (%d,%d) seq=%s"
+                  % (n, cx, cy, cur_seq), flush=True)
+        else:
+            print("[far] 数字选窗：请求帧 seq=%s 已前进到 seq=%s，但窗格数/签名一致；"
+                  "按当前窗格 %d 点击 -> (%d,%d)" % (req_seq, cur_seq, n, cx, cy),
+                  flush=True)
         return [cx, cy]
     except Exception as exc:
         print("[far] 处理点击请求异常: %r" % (exc,), flush=True)

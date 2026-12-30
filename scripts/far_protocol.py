@@ -183,7 +183,7 @@ class FarSender(object):
                 self._thread.start()
             return self.round_id
 
-    def observe(self, seq, ok, box, frame_w, source_age=0.0, now=None):
+    def observe(self, seq, ok, box, frame_w, source_age=0.0, now=None, lost=False):
         """喂入一个新帧的跟踪结果。重复/回退帧号不续期，也不改变方向。
 
         返回 True 表示这是一帧新的观测（无论有效与否）。
@@ -204,8 +204,20 @@ class FarSender(object):
             if self._seq is not None and seq_i <= self._seq:
                 return False
             self._seq = seq_i
-            good = bool(ok) and valid_box(box, frame_w)
-            if not good:
+            if not bool(ok):
+                # 失锁（tr.lost）立即停；单纯 KF coast 不刷新观测时间，
+                # 保留上一有效方向，最多发到 max_obs_age（默认 0.45 s）就停。
+                if lost:
+                    self._valid = False
+                    self._box = None
+                    self._side = None
+                    self._revoke_locked("tracking_lost")
+                elif not self._started:
+                    self._valid = False
+                    self._box = None
+                    self._side = None
+                return True
+            if not valid_box(box, frame_w):
                 self._valid = False
                 self._box = None
                 self._side = None
