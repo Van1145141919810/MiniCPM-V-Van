@@ -175,6 +175,23 @@ def _box_iou_xyxy(a, b):
     return inter / ua if ua > 0 else 0.0
 
 
+def _roi_for_box(img_shape, box, margin=2.2, min_half_w=140.0, min_half_h=110.0):
+    """以预测框中心取 ROI：半宽/半高 = max(margin×框尺寸, 最小半宽/半高)，夹到画面内。
+    返回 (x1, y1, x2, y2)（整数像素）。"""
+    H, W = int(img_shape[0]), int(img_shape[1])
+    x1b, y1b, x2b, y2b = [float(v) for v in box[:4]]
+    bw = max(1.0, x2b - x1b)
+    bh = max(1.0, y2b - y1b)
+    cx, cy = (x1b + x2b) / 2.0, (y1b + y2b) / 2.0
+    hw = max(float(margin) * bw, float(min_half_w))
+    hh = max(float(margin) * bh, float(min_half_h))
+    xa = int(max(0, min(W - 2, round(cx - hw))))
+    ya = int(max(0, min(H - 2, round(cy - hh))))
+    xb = int(max(xa + 2, min(W, round(cx + hw))))
+    yb = int(max(ya + 2, min(H, round(cy + hh))))
+    return xa, ya, xb, yb
+
+
 def _auto_center_step(ex, ey, w, h, wpx, mode):
     """O 的自动对准决策（仅 --auto-center 且真飞注入时用）。
 
@@ -931,7 +948,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             print("\n▌ 自动接近到观察位（单窗宽 ≥%d px ≈ %.1f m / 跟丢 / 按键 即停；最长 %.0f s）"
                   % (stop_px, stop_m, max_appr), flush=True)
             if not moving:
-                print("▌   纯查看：只跟踪/显示，不发 W；请人拿着平稳往前（可走 60 s）", flush=True)
+                print("▌   纯查看：只跟踪/显示，不发 W（可走 60 s）；ROI 检测 + KLT 光流兜底已启用", flush=True)
             reason = "达到上限"
             t_start = time.time()
             pushed = 0
@@ -1037,11 +1054,23 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     #   detect 线程没结束时 st["det_busy"]=True → 主循环的 I/B 不会并发用同一个 YOLO socket。
                     _ores = {}
                     st["det_busy"] = True
+                    use_full = (pushed % 10 == 0)   # 每 10 帧全图重锚，其余帧在预测框 ROI 内快检
 
                     def _o_detect():
                         try:
-                            _ores["r"] = yf.detect(img, conf=0.05, merge=merge,
-                                                   merge_gap=a.merge_gap, topk=20, timeout=8.0)
+                            if use_full:
+                                _ores["r"] = yf.detect(img, conf=0.05, merge=merge,
+                                                       merge_gap=a.merge_gap, topk=20,
+                                                       timeout=8.0)
+                            else:
+                                rx1, ry1, rx2, ry2 = _roi_for_box(img.shape, tr.box)
+                                crop = img[ry1:ry2, rx1:rx2]
+                                rr = yf.detect(crop, conf=0.05, imgsz=640, merge=False,
+                                               topk=20, timeout=8.0)
+                                rr["boxes"] = [[b[0] + rx1, b[1] + ry1,
+                                                b[2] + rx1, b[3] + ry1, b[4]]
+                                               for b in rr.get("boxes", [])]
+                                _ores["r"] = rr
                         except Exception as _e:
                             _ores["err"] = _e
                         finally:

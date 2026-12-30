@@ -3,7 +3,8 @@ chcp 936 <nul >nul 2>&1
 cd /d "%~dp0..\_ref\UAV_window" || (echo 找不到 _ref\UAV_window & pause & exit /b 1)
 
 set "KIT=%~dp0..\window_plugin_e51"
-set "PY=C:\miniforge3\envs\dinov2\python.exe"
+rem 2026-12-30：地面端改用 venv_yolo（torch cu126 + CUDA）；dinov2 是 CPU 版 torch，插件约 0.3s/帧太慢
+set "PY=%~dp0venv_yolo\Scripts\python.exe"
 
 if not exist "%PY%" (echo 找不到 GCS Python: "%PY%" & pause & exit /b 1)
 if not exist "gcs_gate.py" (echo 找不到 gcs_gate.py & pause & exit /b 1)

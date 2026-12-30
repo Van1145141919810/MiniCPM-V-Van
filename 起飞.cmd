@@ -8,6 +8,7 @@ set "KEY=%USERPROFILE%\.ssh\dsh_drone"
 set "DRONE=visbot@192.168.2.20"
 set "PY=C:\miniforge3\envs\mcpv\python.exe"
 set "PYW=C:\miniforge3\envs\dinov2\python.exe"
+set "PYV=%~dp0venv_yolo\Scripts\python.exe"
 set "HF_HOME=%~dp0.hf"
 set "HF_ENDPOINT=https://hf-mirror.com"
 set "WINL=%~dp0..\_ref\UAV_window"
@@ -277,7 +278,7 @@ rem Ö»±£ÁôÑ²¼ì×éÄÜÓÃµÄ·ÖÊı(¡İ0.10)£ºHIGH¡İ0.20¡¢LOW 0.10~0.20£»¶ªÆú¼«µÍ·ÖÔëÉù£¬¼
 set "GLASS_CONF_FLOOR=0.10"
 set "PYTHONPATH=%HH%"
 set "WINDOW_FAR_SRC=%~dp0..\MiniCPM-V\src\mcpv"
-start "ÎÄºÀÊÖ³Ö - Ñ¡´°/Ë«Ä¿/ÊÔËã(Ö»¶Á)" /D "%HH%" cmd /k %PYW% window_handheld.py ground --live --full --window-width 1.5 --plugin %PLUG%
+start "ÎÄºÀÊÖ³Ö - Ñ¡´°/Ë«Ä¿/ÊÔËã(Ö»¶Á)" /D "%HH%" cmd /k %PYV% window_handheld.py ground --live --full --window-width 1.5 --plugin %PLUG%
 echo.
 echo  [5/5] ÒÑÆô¶¯£»ÔõÃ´¿´£º
 echo     - ±Ê¼Ç±¾´°¿Ú±êÌâ "Window inspection - HANDHELD / NO CONTROL"£»×óÍ¼µã»ÆÉ«¿ò£¨Ô¼ 50m ¿ªÊ¼£©

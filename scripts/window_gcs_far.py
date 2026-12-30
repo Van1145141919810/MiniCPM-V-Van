@@ -260,6 +260,37 @@ def _compose(left, state, show):
     return out  # 不加网页角标，避免和旧框/跟踪框混淆；B 窗口标题栏已说明新流程
 
 
+FAR_TITLE = "OLD FAR - my window (tracking)"
+
+
+class _FarWindow:
+    """2026-12-30：旧远距单独窗口（我的 YOLO 框/实时跟踪框），直接显示本地合成帧，
+    不再依赖网页 8080/8091 的 HTTP+浏览器延迟。与文豪 B 窗口分开。"""
+
+    def __init__(self):
+        self.alive = True
+        try:
+            cv2.namedWindow(FAR_TITLE, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(FAR_TITLE, 1280, 720)
+        except Exception as exc:
+            print("[far] 创建旧远距窗口失败(仅网页可用): %r" % (exc,), flush=True)
+            self.alive = False
+
+    def show(self, img):
+        if not self.alive:
+            return
+        try:
+            if img.shape[1] != 1280 or img.shape[0] != 720:
+                img = cv2.resize(img, (1280, 720), interpolation=cv2.INTER_LINEAR)
+            cv2.imshow(FAR_TITLE, img)
+            if cv2.getWindowProperty(FAR_TITLE, cv2.WND_PROP_VISIBLE) < 1:
+                self.alive = False
+                print("[far] 旧远距窗口已关闭（网页 8091 仍在；按 C 可重开）", flush=True)
+        except Exception as exc:
+            self.alive = False
+            print("[far] 旧远距窗口显示失败: %r" % (exc,), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin", required=True, help="巡检组 inspection.py")
@@ -267,6 +298,22 @@ def main():
     args = ap.parse_args()
 
     import window_live as wl  # 必须在 cwd=UAV_window 根目录下导入
+
+    # 2026-12-30：B 窗口在 SELECT 时每帧 waitKey(90ms)，会拖慢整条 ground 链；
+    # 在本地把等待上限压到 20ms（不改文豪文件/握手指纹），点击响应仍正常。
+    _cv2_waitkey = cv2.waitKey
+
+    def _fast_waitkey(ms=0):
+        try:
+            ms = int(ms)
+        except Exception:
+            ms = 0
+        if ms > 20:
+            ms = 20
+        return _cv2_waitkey(ms)
+
+    cv2.waitKey = _fast_waitkey
+    farview = _FarWindow()
 
     # 正式链路：B 窗口（文豪地面检测窗口，鼠标点选）恢复；H 仅控制“网页是否额外叠文豪画面”，默认关
     _write_json(_NEWVIEW, {"show": False})
@@ -281,6 +328,18 @@ def main():
             show = _show_new()
             frame = _compose(left, state, show)
             SNAP.update(frame)
+            # 旧远距独立窗口：show=False 时 frame 就是“左图+旧框”，直接复用
+            if show:
+                far_frame = left
+                if _far_advice() is not None:
+                    try:
+                        from advice_overlay import draw_advice
+                        far_frame = draw_advice(left)
+                    except Exception:
+                        pass
+            else:
+                far_frame = frame
+            farview.show(far_frame)
         except Exception as exc:
             print("[far] 合成画面失败(忽略): %r" % (exc,), flush=True)
         # 3) 给旧控制台写新 host 状态（SELECT/panes 数目），数字选窗备用
@@ -309,8 +368,9 @@ def main():
 
     wl.Display.__call__ = call
     httpd = _start_snapshot_server(args.port)
-    print("[far-snapshot] http://127.0.0.1:%d/snapshot.jpg 网页=旧远距框；B 窗口=文豪近端框(鼠标点选)"
-          % args.port, flush=True)
+    print("[far-snapshot] http://127.0.0.1:%d/snapshot.jpg 网页=旧远距框；"
+          "B 窗口=文豪近端框(鼠标点选)；独立窗口 '%s'=旧远距跟踪" % (args.port, FAR_TITLE),
+          flush=True)
     try:
         # 5568 隧道重启/瞬断时自动重连（aircraft 侧 window_live 会接受新连接，原授权作废需重开任务）
         while True:
