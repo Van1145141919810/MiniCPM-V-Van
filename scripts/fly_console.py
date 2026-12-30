@@ -575,6 +575,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 while st.get("sweep_active") and time.time() - _t0 < 1.5:
                     time.sleep(0.02)
                 print("▌ 环视已停：继续处理按键 %r" % k, flush=True)
+            elif k not in "lx":
+                # 2026-12-30：WASD/RF/QE/空格等手动键也必须等环视转停后再交飞机，
+                # 避免自动 e 和手动键混在一批；L/X 紧急键不等，立即往下透传。
+                _t0 = time.time()
+                while st.get("sweep_active") and time.time() - _t0 < 1.5:
+                    time.sleep(0.02)
             # 其它键（l / w a s d r f q e / 空格 / ...）→ 走下面的正常处理（透传给飞机）
         if k == "\x1b":
             print("\n▌ 退出控制台（飞机保持当前状态）")
@@ -790,6 +796,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             def _o_key(ch):
                 """O 期间的按键：Esc/L/X 等立即透传；I/U/O/B/G/T/数字 属于本控制台，
                 等 O 停稳后再交主循环处理（避免把 T 和最后的 w 拼在同一批里被新 host 丢掉）。"""
+                stop_evt.set()
+                if th is not None:
+                    th.join(timeout=0.15)   # 先停自动 w，避免手动键后面还跟着自动注入
                 if ch == "\x1b":
                     st["quit"] = True
                     return
