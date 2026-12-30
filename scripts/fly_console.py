@@ -75,16 +75,10 @@ def _newview_paths():
             os.path.join(d, "cpmv_newstate.json"))
 
 
-def _toggle_newview():
-    """H：显示/隐藏网页画面里文豪新流程的近端框（与旧远距框允许重叠）。"""
+def _set_newview(on):
+    """设置网页画面里文豪近端框的显示状态（T 交接后自动打开；H 可切换）。"""
     view_p, _click_p, _state_p = _newview_paths()
-    on = False
-    try:
-        with open(view_p, "r", encoding="utf-8") as f:
-            on = bool(json.load(f).get("show"))
-    except Exception:
-        on = False
-    on = not on
+    on = bool(on)
     try:
         with open(view_p, "w", encoding="utf-8") as f:
             json.dump({"show": on}, f)
@@ -94,6 +88,18 @@ def _toggle_newview():
     print("\n▌ 文豪近端窗户框（网页识别画面）→ %s%s"
           % ("显示 ON" if on else "隐藏 OFF",
              "（金色框/编号；再按 H 关）" if on else "（旧远距框不受影响，按 I 仍出）"), flush=True)
+
+
+def _toggle_newview():
+    """H：显示/隐藏网页画面里文豪新流程的近端框（与旧远距框允许重叠）。"""
+    view_p = _newview_paths()[0]
+    on = False
+    try:
+        with open(view_p, "r", encoding="utf-8") as f:
+            on = bool(json.load(f).get("show"))
+    except Exception:
+        on = False
+    _set_newview(not on)
 
 
 def _try_pane_click(k):
@@ -1053,6 +1059,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                   text="已交接 T（数字键交给飞机/文豪）")
             except Exception:
                 pass
+            # 2026-12-30：T 交接后自动把文豪近端框显示到网页识别画面（H 可关）
+            _set_newview(True)
             continue
         # ---- G：窗户救援（转发后同样清空）----
         if k == "g":
