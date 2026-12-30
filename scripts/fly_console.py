@@ -1466,12 +1466,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 frame_dt_ema = (dt_src if frame_dt_ema is None
                                                 else 0.7 * frame_dt_ema + 0.3 * dt_src)
                         prev_seq, prev_seq_t = seq_now, recv_now
-                    low_fps = frame_dt_ema is not None and frame_dt_ema >= 0.125
+                    low_fps = frame_dt_ema is not None and frame_dt_ema >= 0.13
                     # 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标。
                     # 取图/推理都在这个线程里，接管键由 KeyPump 另一个线程读取；
                     # 发送线程按帧龄与接管状态自行停发，不会被这里的 0.8 s 推理卡住。
                     # 每 10 帧全图重锚；连续靠光流/coast 时提前全图重锚（低帧率时更稳）
-                    # 低帧率（源帧间隔≥0.125 s，约≤8 fps）时每 0.8 s 额外全图重锚：
+                    # 低帧率（源帧间隔≥0.13 s，约≤7.7 fps）时每 0.8 s 额外全图重锚：
                     # 5 fps 原来 10 帧要等 2 s，ROI 尺度累计偏小；离线 5 fps 回放
                     # 实测 v3 从 241→353 px、v4 不丢帧率 89%→100%；6/7.5 fps 也都
                     # 在到点前不丢并到达 276 px。10 fps 实测 0.8 s 重锚反而让 v3
