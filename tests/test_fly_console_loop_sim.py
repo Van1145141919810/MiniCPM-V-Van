@@ -133,6 +133,19 @@ class SimFlightManualExit(SimFlight):
             ).start()
 
 
+class SimFlightHostStop(SimFlight):
+    """发 p 后 0.3 s 模拟机载回执失效/断流而主动停发远距。"""
+
+    def send(self, ch):
+        super().send(ch)
+        if ch.startswith("p"):
+            threading.Timer(
+                0.3,
+                lambda: self._scan(
+                    "[窗户] 远距已停发，停稳后单按 T 交接，继续远距须重新 P")
+            ).start()
+
+
 class LoopSimTest(unittest.TestCase):
     def test_i_select_o_p_directions_t_interrupt_then_t_after_stop(self):
         flight = SimFlight()
@@ -580,6 +593,51 @@ class LoopSimTest(unittest.TestCase):
         out = buf.getvalue()
         self.assertEqual(flight.sent, [])
         self.assertIn("3 s 内没有新帧确认目标", out)
+
+    def test_host_initiated_far_stop_also_stops_console(self):
+        flight = SimFlightHostStop()
+        flight._scan("[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | J=正常降落")
+        keys = TimedKeys([(0.0, "i"), (0.8, "1"), (1.1, "o"), (2.4, "\x1b")])
+        frame = np.zeros((540, 960, 3), np.uint8)
+        counter = {"n": 0}
+        lock = threading.Lock()
+
+        def fake_grab(live, offline_frames, idx):
+            with lock:
+                counter["n"] += 1
+                seq = counter["n"]
+            return (frame.copy(), "sim seq=%d" % seq,
+                    {"seq": seq, "capture": 1.0, "age": 0.0,
+                     "stage": "MANUAL", "recv": time.monotonic()})
+
+        args = types.SimpleNamespace(
+            yolo_conf=0.20, merge_gap=0.15, stop_m=8.5, blind_push=0.0,
+            watchdog=True, auto_center=False, max_approach_s=300.0,
+            no_merge=False)
+        buf = io.StringIO()
+        err = []
+
+        def runner():
+            try:
+                fc.run_yolo_loop(args, True, True, flight, keys, SimYolo())
+            except Exception as exc:
+                err.append(exc)
+
+        with unittest.mock.patch.object(fc, "grab_frame_meta", side_effect=fake_grab), \
+                contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=runner, daemon=True)
+            th.start()
+            th.join(timeout=10.0)
+            if th.is_alive():
+                with keys.lock:
+                    keys.q.appendleft((0.0, "\x1b"))
+                th.join(timeout=3.0)
+        self.assertFalse(err, err)
+        self.assertFalse(th.is_alive(), "simulation did not exit")
+        out = buf.getvalue()
+        self.assertNotIn(" ", flight.sent)
+        self.assertIn("机载远距已停发", out)
+        self.assertEqual("".join(flight.sent).count("p"), 1)
 
 
 if __name__ == "__main__":

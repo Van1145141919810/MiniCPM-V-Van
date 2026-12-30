@@ -1460,6 +1460,14 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         reason = ("O 后 3 s 内没有新帧确认目标（可能帧号未前进/帧龄过旧/跟踪无效）"
                                   "；请重按 I 重新检测后再 O")
                         break
+                    if (moving and sender is not None and sender.p_sent
+                            and flight.far_stopped_t > round_wall):
+                        # 机载窗户回执失效/0.3s 方向断流/超时/人工接管后会主动停远距；
+                        # 地面必须同步停发，不能继续对已停的会话发方向。
+                        reason = ("机载远距已停发（回执失效/断流/超时/接管）—— 已同步停发；"
+                                  "继续远距须重新按 O 发 p，不会自动补发")
+                        o_ctl["host_stopped"] = True
+                        break
                     if not live:
                         # 离线演示：每次迭代推进 1 帧（快速播放，方便看效果）
                         st["idx"] = (st["idx"] + 1) % len(offline_frames)
@@ -1668,14 +1676,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 pump.stop()
                 pump.join(0.2)
                 if sender is not None:
-                    if moving and not o_ctl.get("stop_sent") and not o_ctl.get("no_t"):
+                    if (moving and not o_ctl.get("stop_sent") and not o_ctl.get("no_t")
+                            and not o_ctl.get("host_stopped")):
                         p_was = sender.p_sent
                         sender.request_stop(send_space=True, reason="o_end")
                         if p_was:
                             st["far_space_t"] = time.time()
                     sender.stop()
                     st["far_stop_needed"] = bool(moving and sender.p_sent
-                                                 and not o_ctl.get("no_t"))
+                                                 and not o_ctl.get("no_t")
+                                                 and not o_ctl.get("host_stopped"))
                 else:
                     st["far_stop_needed"] = False
             try:
