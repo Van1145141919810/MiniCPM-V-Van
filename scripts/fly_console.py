@@ -1314,7 +1314,13 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             flight.alive())
 
                 sender = FarSender(send_fn=flight.send, gate_fn=_far_gate)
-                sender.begin_round(threaded=True, min_seq=start_seq)
+                try:
+                    sender.begin_round(threaded=True, min_seq=start_seq)
+                except Exception as exc:
+                    sender.stop()
+                    print("\n▌ 上一轮远距发送线程仍未退出，暂不进入 O（请稍后重按 O）: %r"
+                          % (exc,), flush=True)
+                    continue
             o_ctl = {"active": True, "reason": None, "stop_sent": False,
              "round_wall": round_wall}
             revoke_cn = {

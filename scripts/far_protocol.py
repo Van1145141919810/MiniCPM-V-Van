@@ -151,6 +151,14 @@ class FarSender(object):
         min_seq 是操作员按 O 前已经看过的最后一帧 seq；<= min_seq 的旧帧
         不能用来发 p（要求 O 后先用新帧确认目标）。
         """
+        # 先停止上一轮线程（不能持锁 join：旧线程的 tick 也要拿这把锁）。
+        with self._lock:
+            old = self._thread
+        if old is not None and old.is_alive() and old is not threading.current_thread():
+            self._stop_evt.set()
+            old.join(timeout=0.5)
+            if old.is_alive():
+                raise RuntimeError("上一轮远距发送线程未退出")
         with self._lock:
             self.round_id += 1
             self._active = True
@@ -172,10 +180,6 @@ class FarSender(object):
             self._space_sent = False
             self._takeover_sent = False
             self._stop_evt.clear()
-            if self._thread is not None and self._thread.is_alive():
-                # 上一轮线程应当已停；避免两个发送线程并存
-                self._stop_evt.set()
-                self._thread.join(timeout=0.2)
             self._thread = None
             if threaded:
                 self._thread = threading.Thread(
