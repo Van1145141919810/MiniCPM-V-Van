@@ -126,12 +126,14 @@ class FarTracker(AdvTracker):
         """覆盖 AdvTracker._assoc：远段放宽关联门限，近段沿用原门限，避免远窗小/抖动时丢目标。"""
         far = self._far_now()
         if far:
-            max_scale = 1.42 * loose
-            min_w = 0.60 * self.w0
-            med_lo, med_hi = 0.68, 1.38
-            iou_min = 0.08
-            near_d_frac, near_ratio = 0.45, 1.35
-            min_h_frac = 0.40
+            # 2026-12-30 二次放宽：远段门/窗常出现门扇合并/拆分（如 135→204px），
+            # 宽度中位带与单帧尺度再放宽；近段仍严格。
+            max_scale = 1.60 * loose
+            min_w = 0.55 * self.w0
+            med_lo, med_hi = 0.58, 1.65
+            iou_min = 0.06
+            near_d_frac, near_ratio = 0.50, 1.40
+            min_h_frac = 0.35
         else:
             max_scale = self.max_scale_step * loose
             min_w = self.min_w
@@ -182,7 +184,7 @@ class FarTracker(AdvTracker):
         self.max_w = max(self.max_w, w)
         ws = sorted(h[2] for h in self.hist[-10:])
         med = ws[len(ws) // 2] if ws else w
-        shrink_lo = 0.68 if self._far_now() else 0.80
+        shrink_lo = 0.60 if self._far_now() else 0.80
         if w < shrink_lo * med:
             self.shrink_run += 1
         else:
