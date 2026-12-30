@@ -1,17 +1,20 @@
-"""window_gcs_far.py —— 新窗户 GCS 无窗口地面端 + 旧远距控制台的 8091 快照桥。
+"""window_gcs_far.py —— 新窗户 GCS 地面端（带 B 窗口）+ 旧远距控制台的 8091 快照桥。
 
-网页 8080「识别画面」拉 http://127.0.0.1:8091/snapshot.jpg。本脚本把新 host
-（window_live.py ground）接管成**无 OpenCV 窗口**运行，并合成同一张 960x540 图：
-    · 底图：新 host 左目图；按 H（旧 fly_console）后叠上文豪新流程的金色框/编号/四角候选
-    · 上层：旧 fly_console 写的 advice.json 远距候选框（按 I 才出；T 后清空）
-  → 两层都在网页同一块识别画面里，允许重叠，不再弹 B 窗口。
+两套画面各归各：
+  · B 窗口（笔记本上新起的 OpenCV「Window inspection - LIVE」，新 host 的 Display）：
+      文豪近端流程画面 + 金色框/编号/虚线；**用鼠标点击目标窗格**（SELECT 阶段），
+      窗口内按键/接管逻辑与原版一致。
+  · 网页 8080「识别画面」= http://127.0.0.1:8091/snapshot.jpg：
+      旧 fly_console 的远距框（按 I 出候选；按数字锁定后 O 期间显示实时跟踪框
+      LOCK/COAST/STOP；T 后清空）。默认不叠文豪画面。
+      H（旧控制台本地键）可选：把文豪新近端画面也叠进网页（默认关，仅对照用）。
 
-无窗口后的选窗：新 host 的 SELECT 需要点击；这里改由旧 fly_console 的数字键
-（网页里金色框的 01/02… 编号）写 cpmv_click.json，本脚本把窗格中心坐标作为
-click 回执发给飞机（等价鼠标点窗格中心）。仅 stage=SELECT 且 active 时生效。
+选窗有两种方式：
+  1) 主方式：B 窗口鼠标点击窗格内部（新 host 原版 Display，坐标 960x540 左目）；
+  2) 备用：旧控制台在 SELECT 时按数字（窗格中心）→ cpmv_click.json → 本脚本转成等价点击。
 
-状态文件（与 advice.json 同目录，默认 %TEMP%）：
-  cpmv_newview.json  {"show": true/false}      H 切换文豪框是否叠进网页画面
+控制文件（仓库根 .window_state/）：
+  cpmv_newview.json  {"show": true/false}      H：网页是否额外叠文豪画面
   cpmv_newstate.json {"active","stage","panes","seq","t"}  给旧控制台判断 SELECT/窗格数
   cpmv_click.json    {"pane": N, "t": ...}     旧控制台按数字 → 本脚本转成点击
 """
@@ -182,113 +185,79 @@ def _status_badge(img, show, state):
     """顶部一行小字，说明当前网页图层状态（ASCII，避免字体问题）。"""
     try:
         stage = state.get("stage") or "-"
-        txt = ("NEW UI: ON  stage=%s  H=toggle" % stage if show
-               else "NEW UI: OFF  H=show near-window boxes")
-        cv2.putText(img, txt, (max(4, img.shape[1] - 330), 18), cv2.FONT_HERSHEY_SIMPLEX,
+        txt = ("WEB: +new overlay (H off) stage=%s" % stage if show
+               else "WEB: old far boxes   B: near window (mouse click)")
+        cv2.putText(img, txt, (max(4, img.shape[1] - 430), 18), cv2.FONT_HERSHEY_SIMPLEX,
                     .42, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(img, txt, (max(4, img.shape[1] - 330), 18), cv2.FONT_HERSHEY_SIMPLEX,
-                    .42, (0, 255, 0) if show else (0, 220, 255), 1, cv2.LINE_AA)
+        cv2.putText(img, txt, (max(4, img.shape[1] - 430), 18), cv2.FONT_HERSHEY_SIMPLEX,
+                    .42, (0, 220, 255) if show else (200, 200, 200), 1, cv2.LINE_AA)
     except Exception:
         pass
     return img
 
 
-class HeadlessDisplay:
-    """替代 window_live.Display：不创建任何 OpenCV 窗口。
-
-    - 只保存状态/消费点击请求；
-    - 返回值与 Display.__call__ 一致：(click, cancel)；
-    - click 为左目画面像素坐标 [x, y]（0<=x<960, 0<=y<540），由数字选窗格产生。
-    """
-    name = "Window inspection - HEADLESS"
-
-    def __init__(self):
-        from tools.window_seed.fpv_ui import render, _TOP
-        self.render = render
-        self.top = _TOP
-        self.click = None
-        self.last_state = None
-        self._t_state = 0.0
-        self._t_warn = 0.0
-
-    def _consume_click(self, state):
-        req = _read_json(_CLICK)
-        if not isinstance(req, dict):
-            return None
-        try:
-            age = time.time() - float(req.get("t", 0.0))
-            stage = state.get("stage")
-            active = bool(state.get("active"))
-            panes = state.get("panes") or []
-            if age > 8.0 or (active and stage in ("APPROACH", "DOCKED", "HOLD", "MANUAL")):
-                try:
-                    os.unlink(_CLICK)
-                except Exception:
-                    pass
-                return None
-            if not (active and stage == "SELECT" and panes):
-                return None
+def _consume_click(state):
+    """数字选窗备用通道：旧控制台在 SELECT 时按数字写 cpmv_click.json，
+    这里把对应窗格中心作为“等价点击”返回（鼠标点 B 窗口仍是主方式）。"""
+    req = _read_json(_CLICK)
+    if not isinstance(req, dict):
+        return None
+    try:
+        age = time.time() - float(req.get("t", 0.0))
+        stage = state.get("stage")
+        active = bool(state.get("active"))
+        panes = state.get("panes") or []
+        if age > 8.0 or (active and stage in ("APPROACH", "DOCKED", "HOLD", "MANUAL")):
             try:
                 os.unlink(_CLICK)
             except Exception:
                 pass
-            n = int(req.get("pane", 0))
-            if not 1 <= n <= len(panes):
-                print("[far] 请求窗格 %d 不存在（当前 %d 个）" % (n, len(panes)), flush=True)
-                return None
-            quad = np.asarray(panes[n - 1]["raw_quad"], dtype=float)
-            x, y = float(quad[:, 0].mean()), float(quad[:, 1].mean())
-            cx, cy = int(round(x)), int(round(y))
-            if not (0 <= cx < 960 and 0 <= cy < 540):
-                print("[far] 窗格 %d 中心 (%.1f,%.1f) 超出画面，忽略" % (n, x, y), flush=True)
-                return None
-            print("[far] 窗格 %d 点击回执 -> (%d,%d) seq=%s" % (n, cx, cy, state.get("seq")),
-                  flush=True)
-            return [cx, cy]
-        except Exception as exc:
-            print("[far] 处理点击请求异常: %r" % (exc,), flush=True)
             return None
+        if not (active and stage == "SELECT" and panes):
+            return None
+        try:
+            os.unlink(_CLICK)
+        except Exception:
+            pass
+        n = int(req.get("pane", 0))
+        if not 1 <= n <= len(panes):
+            print("[far] 请求窗格 %d 不存在（当前 %d 个）" % (n, len(panes)), flush=True)
+            return None
+        quad = np.asarray(panes[n - 1]["raw_quad"], dtype=float)
+        x, y = float(quad[:, 0].mean()), float(quad[:, 1].mean())
+        cx, cy = int(round(x)), int(round(y))
+        if not (0 <= cx < 960 and 0 <= cy < 540):
+            print("[far] 窗格 %d 中心 (%.1f,%.1f) 超出画面，忽略" % (n, x, y), flush=True)
+            return None
+        print("[far] 数字选窗：窗格 %d 点击回执 -> (%d,%d) seq=%s" % (n, cx, cy, state.get("seq")),
+              flush=True)
+        return [cx, cy]
+    except Exception as exc:
+        print("[far] 处理点击请求异常: %r" % (exc,), flush=True)
+        return None
 
-    def __call__(self, left, state):
-        click = self._consume_click(state)
-        self.click = click
-        now = time.time()
-        if now - self._t_state > 0.1:
-            self._t_state = now
-            _write_json(_NEWSTATE, {
-                "t": now,
-                "active": bool(state.get("active")),
-                "stage": state.get("stage") or "",
-                "panes": len(state.get("panes") or []),
-                "chosen": state.get("chosen"),
-                "seq": state.get("seq"),
-            })
-        time.sleep(0.002)
-        return click, False
 
-
-def _compose(left, state, show, display):
-    """网页 8091 的合成帧：新 host 场景（可选）+ 旧远距框（有则叠加）。"""
+def _compose(left, state, show):
+    """网页 8091 帧：旧远距框（I/O 实时跟踪）为主；H 打开时额外叠文豪新近端画面。
+    文豪自己的近端框/鼠标选窗在 B 窗口（window_live.Display），不依赖网页。"""
     out = left
     if show:
         try:
-            canvas = display.render(left, state)
+            from tools.window_seed.fpv_ui import render, _TOP
+            canvas = render(left, state)
             h = left.shape[0]
-            scene = canvas[display.top:display.top + h]
+            scene = canvas[_TOP:_TOP + h]
             if scene.shape == left.shape:
                 out = scene.copy()
-        except Exception as exc:
-            now = time.time()
-            if now - getattr(display, "_t_warn", 0.0) > 5.0:
-                display._t_warn = now
-                print("[far] render 失败(忽略): %r" % (exc,), flush=True)
+        except Exception:
+            pass
     if _far_advice() is not None:
         try:
             from advice_overlay import draw_advice
             out = draw_advice(out)
         except Exception:
             pass
-    return _status_badge(out, show, state)
+    return out  # 不加网页角标，避免和旧框/跟踪框混淆；B 窗口标题栏已说明新流程
 
 
 def main():
@@ -299,25 +268,49 @@ def main():
 
     import window_live as wl  # 必须在 cwd=UAV_window 根目录下导入
 
-    display = HeadlessDisplay()
-    orig_call = HeadlessDisplay.__call__
+    # 正式链路：B 窗口（文豪地面检测窗口，鼠标点选）恢复；H 仅控制“网页是否额外叠文豪画面”，默认关
+    _write_json(_NEWVIEW, {"show": False})
+    orig_call = wl.Display.__call__
+    prev_state_t = [0.0]
 
     def call(self, left, state):
+        # 1) 先走新 host 自己的 Display：弹出 B 窗口、处理鼠标点击/按键、返回 (click, cancel)
         click, cancel = orig_call(self, left, state)
-        self.last_state = state
+        # 2) 8091 网页快照：旧远距框（O 期间含实时跟踪框 track_box）；H 开才额外叠新 host 画面
         try:
             show = _show_new()
-            frame = _compose(left, state, show, self)
+            frame = _compose(left, state, show)
             SNAP.update(frame)
         except Exception as exc:
             print("[far] 合成画面失败(忽略): %r" % (exc,), flush=True)
+        # 3) 给旧控制台写新 host 状态（SELECT/panes 数目），数字选窗备用
+        now = time.time()
+        if now - prev_state_t[0] > 0.1:
+            prev_state_t[0] = now
+            _write_json(_NEWSTATE, {
+                "t": now,
+                "active": bool(state.get("active")),
+                "stage": state.get("stage") or "",
+                "panes": len(state.get("panes") or []),
+                "chosen": state.get("chosen"),
+                "seq": state.get("seq"),
+            })
+        # 4) 鼠标没点、但旧控制台按了数字 → 数字选窗格中心作为等价点击
+        if click is None:
+            alt = _consume_click(state)
+            if alt is not None:
+                click = alt
+        else:
+            try:
+                os.unlink(_CLICK)
+            except Exception:
+                pass
         return click, cancel
 
-    HeadlessDisplay.__call__ = call
-    wl.Display = HeadlessDisplay       # 关键：不创建 OpenCV 窗口，不再弹 B
+    wl.Display.__call__ = call
     httpd = _start_snapshot_server(args.port)
-    print("[far-snapshot] http://127.0.0.1:%d/snapshot.jpg (网页识别画面；无 B 窗口)" % args.port,
-          flush=True)
+    print("[far-snapshot] http://127.0.0.1:%d/snapshot.jpg 网页=旧远距框；B 窗口=文豪近端框(鼠标点选)"
+          % args.port, flush=True)
     try:
         # 5568 隧道重启/瞬断时自动重连（aircraft 侧 window_live 会接受新连接，原授权作废需重开任务）
         while True:

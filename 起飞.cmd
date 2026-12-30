@@ -45,7 +45,7 @@ echo   【三、飞】
 echo     4  起飞          打开普通 SSH 前台终端，执行 ~/fly.sh（网页先生成脚本）
 echo.
 echo   【四、看】
-echo     C  纯查看       只开网页识别（不跑 ~/fly.sh、不解锁、不发设定点）：手持/桌面看远、近框
+echo     C  纯查看       只开识别（不跑 ~/fly.sh、不解锁、不发设定点）：网页=远距旧框，B 窗口=文豪近端框/点选
 echo     8  看状态        tmux / 端口 / GCS 进程
 echo     7  看监控网页    重开隧道(8080+5568) + 浏览器 127.0.0.1:8080
 echo.
@@ -158,7 +158,7 @@ echo  [3/4] 笔记本窗户 GCS + 远距 YOLO 8098（I/U/O 用）
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
 start "笔记本窗户检测 - 网页画面" /min cmd /c "%~dp0start_gcs_window.bat"
-echo    已启动（GCS 在后台；画面进网页 8080「识别画面」，不弹 B 窗口）。
+echo    已启动（会弹 B 窗口「Window inspection - LIVE」= 文豪近端框/鼠标点选；网页 8080 = 旧远距框）。
 call "%~dp0start_yolo.bat"
 echo    远距 YOLO 8098 已起/复用；新窗户 GCS 同时提供 8091 左目快照给旧 fly_console I/U/O。
 timeout /t 5 /nobreak >nul
@@ -175,8 +175,8 @@ echo        远距：I 检测 -> 数字选 -> U 环视 / O 自动接近到 5.5m -> T 交接给新窗
 echo     3. 交接后按新流程：T/已交接 -> 笔记本检测画面 SELECT 点击目标大窗 -> 回 A 等 READY。
 echo     4. 按 K 后 1.5 秒内回车确认；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
 echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
-echo     （网页 8080「识别画面」= 唯一画面：I 旧远距框；H 显示/隐藏文豪近距框（可重叠）；不弹 B 窗口）
-echo     （T 交接后：网页显示 SELECT 时按金色框编号 1/2.. 选窗；READY 后 A 按 K + 回车确认）
+echo     （网页 8080「识别画面」= 旧远距框（I 候选；O 实时跟踪框；T 后清空）；B 窗口 = 文豪近端画面）
+echo     （T 交接后：在 B 窗口 SELECT 用鼠标点击目标窗格（或按数字 1/2..）；READY 后 A 按 K + 回车确认）
 echo  ============================================================
 echo.
 pause & goto menu
@@ -199,7 +199,7 @@ echo.
 echo  [3/5] 笔记本 SSH 隧道（8080 网页 + 5568 检测）
 call :tunnel
 echo.
-echo  [4/5] 笔记本新窗户 GCS（无 B 窗口，画面进 8091 网页）+ 远距 YOLO 8098
+echo  [4/5] 笔记本新窗户 GCS（B 窗口=文豪近端框/鼠标点选）+ 远距 YOLO 8098
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
 start "笔记本窗户检测 - 纯查看（不飞）" /min cmd /c "%~dp0start_gcs_window.bat"
 call "%~dp0start_yolo.bat"
@@ -213,13 +213,13 @@ call :openweb_no_tunnel
 echo.
 echo  ============================================================
 echo   已起。怎么看：
-echo     - 网页 8080「识别画面」是唯一画面（不再弹 B 窗口）：
-echo         按 I   → 旧远距框（YOLO，按数字选/O 接近；T 后清空）
-echo         按 H   → 显示/隐藏文豪新流程的近端金色框/编号（可和旧框重叠；再按 H 关）
+echo     - 网页 8080「识别画面」= 你的旧远距框：按 I 出候选；数字锁定后 O 显示实时跟踪框（绿/橙/红）；T 后清空
+echo     - 笔记本新起的 B 窗口「Window inspection - LIVE」= 文豪近端框/编号和虚线；SELECT 时鼠标点目标窗格
+echo     - H（旧控制台）可选把文豪近端画面也叠进网页（默认关，仅对照；再按 H 关）
 echo     - 纯查看不解锁、不发设定点；I/U/O 里的 U/O 不会真的转/前进。
 echo     - 要演示 T→SELECT→K 或真飞：先按 5 收尾，切 MANUAL 按 2（start_all）→
 echo       网页生成 check 版 ~/fly.sh → 按 4 选 1（A 终端）或 2（远距控制台）；
-echo       交接后网页显示 SELECT 时按金色框编号 1/2.. 选窗，READY 后 K + 回车。
+echo       交接后在 B 窗口 SELECT 鼠标点目标窗格（或按数字 1/2..），READY 后 K + 回车。
 echo  ============================================================
 echo.
 pause & goto menu

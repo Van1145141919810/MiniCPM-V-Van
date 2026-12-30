@@ -85,9 +85,10 @@ def _set_newview(on):
     except Exception as e:
         print("\n▌ 切换近端窗户框失败：%s" % e, flush=True)
         return
-    print("\n▌ 文豪近端窗户框（网页识别画面）→ %s%s"
+    print("\n▌ 网页额外叠加文豪近端画面 → %s%s"
           % ("显示 ON" if on else "隐藏 OFF",
-             "（金色框/编号；再按 H 关）" if on else "（旧远距框不受影响，按 I 仍出）"), flush=True)
+             "（仅对照；B 窗口仍独立显示/可点，再按 H 关）" if on
+             else "（B 窗口仍独立显示/可点；网页仍是旧远距框）"), flush=True)
 
 
 def _toggle_newview():
@@ -676,8 +677,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             # 2026-12-30：T 交接后（新 host 窗户流程）不能再靠 I 重置 handoff；
             # 交接前随时按 I 都会重新取图检测，不受影响。
             if st.get("handoff"):
-                print("\n▌ 已交接给窗户流程：不再用远距 I 检测；H 显示/隐藏文豪近端框；"
-                      "SELECT 时按网页金色框编号选窗，READY 后按 K+回车确认", flush=True)
+                print("\n▌ 已交接给窗户流程：不再用远距 I 检测；H 可选把文豪画面叠到网页；"
+                      "请在 B 检测窗口点选目标窗格（或按数字 1/2.. 等价点窗格中心）；"
+                      "READY 后按 K+回车确认", flush=True)
                 continue
             if st.get("det_busy"):
                 print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
@@ -1049,9 +1051,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if moving:
                 print("\n▌ T 已转发 → 数字键交给飞机 / 文豪（选点 / y <轨迹ID>）；我们的候选已清空",
                       flush=True)
-                print("▌   → 窗户流程：按 H 在网页识别画面显示/隐藏文豪近端框；"
-                      "网页显示 SELECT 时按金色框编号(1/2..)选窗（等价点击窗格中心）；"
-                      "READY 后按 K + 回车确认", flush=True)
+                print("▌   → 窗户流程：笔记本新起的 B 窗口「Window inspection - LIVE」显示文豪近端框；"
+                      "SELECT 时用鼠标点击目标窗格内部（或按数字 1/2.. 等价点窗格中心）；"
+                      "READY 后按 K + 回车确认；H 可选把文豪画面也叠到网页（默认关）", flush=True)
                 print("▌   → 接下来看飞机回显的提示（会打印在这里）：", flush=True)
                 print("▌      巡逻：『[巡逻] 前往 P1 / P1 扫视 x/8』", flush=True)
                 print("▌      发现红点 → 飞机打印『发现红点…请输 y 后回车』→ 输 y + 回车确认"
@@ -1070,8 +1072,6 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                   text="已交接 T（数字键交给飞机/文豪）")
             except Exception:
                 pass
-            # 2026-12-30：T 交接后自动把文豪近端框显示到网页识别画面（H 可关）
-            _set_newview(True)
             continue
         # ---- G：窗户救援（转发后同样清空）----
         if k == "g":
