@@ -1108,7 +1108,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             flow.reset(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), tuple(tr.box))
                         except Exception:
                             pass
-                    elif flow_run < flow_cap:
+                    # 远段（单窗宽<160px≈>15m）容错更高：光流兜底帧数放宽（真飞 12 / 纯查看 20）；
+                    # 近段保持严格（真飞 8 / 纯查看 15），避免临近交接时被光流带偏。
+                    far_now = tr.window_width_px() < 160.0
+                    flow_cap_now = ((12 if moving else 20) if far_now else flow_cap)
+                    if not ok and flow_run < flow_cap_now:
                         try:
                             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
                             prop = flow.step(gray) if flow.ready else None

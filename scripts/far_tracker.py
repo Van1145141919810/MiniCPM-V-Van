@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from mcpv.tracker_adv import AdvTracker, _cxcywh
+from mcpv.yolo_finder import iou
 
 
 def _grid_points(box):
@@ -114,6 +115,62 @@ class FlowTracker:
 class FarTracker(AdvTracker):
     """AdvTracker + accept()：把光流框/光流匹配的 YOLO 框作为一次正常更新喂回 KF。"""
 
+    def _far_now(self):
+        """单窗宽 <160 px ≈ 距离 >14.7 m 视为远段（容错放宽）；近段保持严格门限。"""
+        try:
+            return self.window_width_px() < 160.0
+        except Exception:
+            return True
+
+    def _assoc(self, cands, pred_box, loose=1.0, strict=True):
+        """覆盖 AdvTracker._assoc：远段放宽关联门限，近段沿用原门限，避免远窗小/抖动时丢目标。"""
+        far = self._far_now()
+        if far:
+            max_scale = 1.42 * loose
+            min_w = 0.60 * self.w0
+            med_lo, med_hi = 0.68, 1.38
+            iou_min = 0.08
+            near_d_frac, near_ratio = 0.45, 1.35
+            min_h_frac = 0.40
+        else:
+            max_scale = self.max_scale_step * loose
+            min_w = self.min_w
+            med_lo, med_hi = 0.80, 1.25
+            iou_min = 0.15
+            near_d_frac, near_ratio = 0.35, 1.25
+            min_h_frac = 0.50
+        pw = max(1.0, pred_box[2] - pred_box[0])
+        ph = max(1.0, pred_box[3] - pred_box[1])
+        pc = np.array([(pred_box[0] + pred_box[2]) / 2, (pred_box[1] + pred_box[3]) / 2])
+        best, bb = -1.0, None
+        for b in cands:
+            bw = max(1.0, b[2] - b[0])
+            bh = max(1.0, b[3] - b[1])
+            if bw < min_w or bh < min_h_frac * max(1.0, ph):
+                continue
+            ratio = max(bw / pw, pw / bw)
+            if ratio > max_scale:
+                continue
+            if self.hist:
+                _ws = sorted(h[2] for h in self.hist[-10:])
+                _med = _ws[len(_ws) // 2]
+                if _med > 0 and not (med_lo * _med <= bw <= med_hi * _med):
+                    continue
+            if max(bh / ph, ph / bh) > max_scale:
+                continue
+            v = iou(pred_box, b)
+            c = np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2])
+            d = float(np.hypot(*(c - pc)))
+            if strict:
+                near_ok = (d <= near_d_frac * max(1.0, min(pw, ph))) and (ratio <= near_ratio)
+                if v < iou_min and not near_ok:
+                    continue
+            s = v + 0.5 * max(0.0, 1.0 - d / (0.8 * max(pw, ph))) \
+                + 0.3 * max(0.0, 1.0 - abs(bw / pw - 1.0))
+            if s > best:
+                best, bb = s, b
+        return bb, best
+
     def accept(self, box, source="flow"):
         box = [float(v) for v in box]
         self.kf.update(box)
@@ -125,7 +182,8 @@ class FarTracker(AdvTracker):
         self.max_w = max(self.max_w, w)
         ws = sorted(h[2] for h in self.hist[-10:])
         med = ws[len(ws) // 2] if ws else w
-        if w < 0.80 * med:
+        shrink_lo = 0.68 if self._far_now() else 0.80
+        if w < shrink_lo * med:
             self.shrink_run += 1
         else:
             self.shrink_run = 0
