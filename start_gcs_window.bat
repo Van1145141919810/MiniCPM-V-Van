@@ -7,6 +7,8 @@ set "PY=C:\miniforge3\envs\dinov2\python.exe"
 
 if not exist "%PY%" (echo 找不到 GCS Python: "%PY%" & pause & exit /b 1)
 if not exist "gcs_gate.py" (echo 找不到 gcs_gate.py & pause & exit /b 1)
+set "FAR=%~dp0..\MiniCPM-V\scripts\window_gcs_far.py"
+if not exist "%FAR%" (echo 找不到 %FAR% & pause & exit /b 1)
 if not exist "%KIT%\inspection.py" (echo 找不到 %KIT%\inspection.py & pause & exit /b 1)
 if not exist "%KIT%\yolo26_dsE1280.pt" (echo 找不到 %KIT%\yolo26_dsE1280.pt & pause & exit /b 1)
 
@@ -22,7 +24,8 @@ set "PYTHONIOENCODING=utf-8"
 echo 窗户 GCS：target=window mode=2（检测画面点选；A 终端在 SSH 前台）
 echo 插件：%KIT%\inspection.py
 echo 仓库：%CD%  隧道：localhost:5568 / 8080
-"%PY%" -u gcs_gate.py --target window --mode 2 --window-stage "%KIT%\inspection.py"
+echo 远距快照：http://127.0.0.1:8091/snapshot.jpg（旧 fly_console I/U/O 用）
+"%PY%" -u "%FAR%" --plugin "%KIT%\inspection.py"
 if errorlevel 1 (
   echo.
   echo GCS 退出，错误码 %errorlevel%。检查上面报错、隧道 8080/5568 和飞机 tmux uav。

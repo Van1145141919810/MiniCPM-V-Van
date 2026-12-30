@@ -32,11 +32,11 @@ echo  ============================================================
 echo    起飞助手   窗户检测 / MicoVIO（UAV_window 007217dc）
 echo  ============================================================
 echo     笔记本 %GCSIP%        飞机 192.168.2.20
-echo     现在在跑： 网页隧道 %P8080%   检测隧道 %P5568%
+echo     现在在跑： 网页隧道 %P8080%   检测隧道 %P5568%   远距图 %P8091%   远距YOLO %P8098%
 echo  ============================================================
 echo   【一、准备】
 echo     1  环境检查      ping / SSH / 两端 UAV_window 版本 / 本地插件
-echo     2  准备飞行      隧道(8080+5568) + 飞机 start_all(窗户/MicoVIO) + 笔记本窗户 GCS
+echo     2  准备飞行      隧道(8080+5568) + 飞机 start_all(窗户/MicoVIO) + 新窗户 GCS + 远距 YOLO
 echo.
 echo   【二、飞之前】
 echo     3  静态自检      本地插件预热 + 机载 dry-run（不解锁、不发设定点）
@@ -104,6 +104,7 @@ if exist "%KIT%\quad_extract.py" (echo    OK %KIT%\quad_extract.py) else (echo  
 if exist "%KIT%\onnx_detect.py" (echo    OK %KIT%\onnx_detect.py) else (echo    x 找不到 %KIT%\onnx_detect.py)
 if exist "%KIT%\yolo26_dsE1280.pt" (echo    OK %KIT%\yolo26_dsE1280.pt) else (echo    x 找不到 %KIT%\yolo26_dsE1280.pt)
 if exist "%PYW%" (echo    OK GCS Python %PYW%) else (echo    x 找不到 GCS Python %PYW%)
+if exist "%~dp0scripts\window_gcs_far.py" (echo    OK scripts\window_gcs_far.py（远距快照桥）) else (echo    x 找不到 scripts\window_gcs_far.py)
 echo    插件版本：e51caf38（首轮基线；含 lsd_box_to_quad，宿主默认 GLASS_LSD_REFIT=0）
 echo.
 echo  ========== 4. 当前 tmux ==========
@@ -151,11 +152,13 @@ echo.
 echo  [2/4] 笔记本 SSH 隧道（网页 8080 + 检测 5568）
 call :tunnel
 echo.
-echo  [3/4] 笔记本窗户 GCS（检测窗口；先停旧的 gcs_gate/window_live/yolo_worker）
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*yolo_worker*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+echo  [3/4] 笔记本窗户 GCS + 远距 YOLO 8098（I/U/O 用）
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
 start "笔记本窗户检测 - 点画面选窗" cmd /k "%~dp0start_gcs_window.bat"
 echo    已启动（GCS 在独立窗口；检测画面会弹出，别关）。
+call "%~dp0start_yolo.bat"
+echo    远距 YOLO 8098 已起/复用；新窗户 GCS 同时提供 8091 左目快照给旧 fly_console I/U/O。
 timeout /t 5 /nobreak >nul
 echo.
 echo  [4/4] 打开网页
@@ -165,11 +168,12 @@ echo  ============================================================
 echo   起好了。按顺序做：
 echo     1. 网页「起飞配置」选「窗户」、定位源「micovio」、模式先选 check（拆桨联调）
 echo        或核对后切 drive；核对 4 m 停靠/高度/限制，预览并生成 ~/fly.sh。
-echo     2. 回到本菜单按 4 打开普通 SSH 前台终端，执行 ~/fly.sh。
-echo     3. 按 T；笔记本检测画面显示 SELECT 后点击目标大窗内部；再回 SSH 终端。
-echo     4. 等 READY，核对同一格/实测垂距/方向；按 K 后 1.5 秒内回车。
+echo     2. 回到本菜单按 4：先选 1（普通 SSH A 终端）做 check；真飞选 2（远距 I/U/O 控制台）
+echo        远距：I 检测 -> 数字选 -> U 环视 / O 自动接近到 5.5m -> T 交接给新窗户流程
+echo     3. 交接后按新流程：T/已交接 -> 笔记本检测画面 SELECT 点击目标大窗 -> 回 A 等 READY。
+echo     4. 按 K 后 1.5 秒内回车确认；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
 echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
-echo     （A = 机载键盘前台；B = 笔记本窗户检测画面点击；不要用旧 fly_console 的 I/U/O）
+echo     （A = 机载键盘前台；B = 笔记本窗户检测画面点击；远距 I/U/O 只在手动段用）
 echo  ============================================================
 echo.
 pause & goto menu
@@ -198,12 +202,12 @@ echo  说明：这里只验证插件预热/推理和机载参数；UART2 与融合实物检查在准备/起飞预
 pause & goto menu
 
 rem ============================================================
-rem  4. 起飞（A 终端）
+rem  4. 起飞（远距 I/U/O + 新窗户）
 rem ============================================================
 :fly
 echo.
 echo  ============================================================
-echo   起飞：新流程（A = 普通 SSH 前台；B = 笔记本窗户检测）
+echo   起飞：新 host 窗户 + 远距 I/U/O（旧 fly_console）
 echo  ============================================================
 echo    前提（缺一步都不行）：
 echo      1) 已在网页选「窗户」+ 定位源 micovio + check/drive，并生成 ~/fly.sh
@@ -211,12 +215,15 @@ echo      2) 真飞前先拆桨联调通过（check）；真飞在网页切 drive 重新生成
 echo      3) 手上有独立遥控器，随时能接管
 echo      4) 飞手确认场地净空；实飞不要在 tmux/后台/重定向里跑
 echo.
-echo    A 终端会连接飞机普通 SSH（端口转发已在菜单 2 的后台隧道里）。
-echo    注意：A 里输入 ~/fly.sh 后，按脚本提示操作；drive 模式下输入大写 FLY 后，
-echo          预检通过会自动切 OFFBOARD、解锁、起飞。
+echo    1 = 普通 A 终端：进入后自己输入 ~/fly.sh；check 拆桨联调用它。
+echo    2 = 远距 I/U/O 控制台：旧 fly_console.py --live --allow-move，跑新 ~/fly.sh；
+echo        I 单帧检测 / 数字选 / B 合并 / U 环视 / O 自动接近到 5.5m / T 交接给窗户流程。
+echo        它只读 8091 左目快照（由新 GCS 提供），仍用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
+echo        L/X 随时生效：O/U 注入时任何按键先停注入再转发；不要拔 SSH 或关控制台。
+echo    A 终端端口转发已在菜单 2 的后台隧道里；实飞不要在 tmux/后台/重定向里跑。
 echo  ============================================================
-echo    1 = 只打开 A 终端（进入后自己输入 ~/fly.sh；推荐先核对）
-echo    2 = 打开 A 终端并直接执行 ~/fly.sh（仍需在终端里输入大写 FLY）
+echo    1 = 普通 A 终端（check/近端；进入后自己输入 ~/fly.sh）
+echo    2 = 远距 I/U/O 控制台（真飞；自动执行 ~/fly.sh；需在控制台输入大写 FLY）
 echo  ============================================================
 set "DM="
 set /p DM=  选 1 / 2（直接回车 = 1）:
@@ -229,9 +236,10 @@ echo.
 pause & goto menu
 
 :fly_move
-start "起飞 A 终端 - 执行 ~/fly.sh" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE% "bash ~/fly.sh"
+start "起飞 - 远距 I/U/O（新 host）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
 echo.
-echo    新窗口已弹出并执行 ~/fly.sh；按终端提示输入大写 FLY。这个菜单窗口留着别关。
+echo    远距 I/U/O 控制台已弹出（内部跑新 ~/fly.sh）；按提示输入大写 FLY。
+echo    I/U/O 到 5.5m 后按 T 交接给新窗户流程；K+回车/M/J/L/X 都透传。
 echo.
 pause & goto menu
 
@@ -245,7 +253,7 @@ echo   收尾：落地上锁后再停
 echo  ============================================================
 echo.
 echo  [1/4] 停笔记本 GCS/窗户 + 旧回退服务
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*winseg_worker*' -or $_.CommandLine -like '*yolo_worker*' -or $_.CommandLine -like '*vlm_bridge*' -or $_.CommandLine -like '*vlm_advisor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*winseg_worker*' -or $_.CommandLine -like '*yolo_worker*' -or $_.CommandLine -like '*vlm_bridge*' -or $_.CommandLine -like '*vlm_advisor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo    已停（本来没在跑就忽略）
 echo.
 echo  [2/4] 停隧道 8080/5568
@@ -309,11 +317,13 @@ echo.
 echo  ========== 笔记本端口/进程 ==========
 netstat -an | findstr /C:"LISTENING" | findstr /C:":8080 " 
 netstat -an | findstr /C:"LISTENING" | findstr /C:":5568 "
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' } | ForEach-Object { 'GCS PID ' + $_.ProcessId + '  ' + $_.CommandLine }" 2>nul
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8091 " 
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8098 " 
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*yolo_worker*' } | ForEach-Object { 'PID ' + $_.ProcessId + '  ' + $_.CommandLine }" 2>nul
 echo.
 echo  怎么看：
 echo    隧道 8080/5568 都应显示 LISTENING
-echo    门窗 GCS 进程应显示 gcs_gate.py --target window ...
+echo    新 GCS/远距 8091/8098/控制台进程应显示在下面
 echo    飞机端应有 tmux 会话 uav（main/mavros/bridge/web/tfmini_plus）
 echo.
 pause & goto menu
@@ -378,14 +388,18 @@ exit /b 0
 :probe
 set "P8080=·"
 set "P5568=·"
+set "P8091=·"
+set "P8098=·"
 netstat -an | findstr /C:"LISTENING" | findstr /C:":8080 " >nul 2>&1 && set "P8080=在"
 netstat -an | findstr /C:"LISTENING" | findstr /C:":5568 " >nul 2>&1 && set "P5568=在"
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8091 " >nul 2>&1 && set "P8091=在"
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8098 " >nul 2>&1 && set "P8098=在"
 exit /b 0
 
 :bye
 call :probe
 echo.
-if "%P8080%%P5568%"=="··" (
+if "%P8080%%P5568%%P8091%%P8098%"=="····" (
   echo   已经全部停了，可以关窗口。
 ) else (
   echo   注意：还有东西在跑（上面标「在」的项），建议先按 5 收尾再关。

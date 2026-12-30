@@ -289,10 +289,12 @@ class Flight(object):
 
         2026-11-24 教训：必须在**[gate]** 行里认，否则 bash 报错把命令原文回显出来时
         （里面正好含"段 manual"）会造成误判。真实的状态行都带 [gate]。"""
-        if "[gate]" not in s:
+        # 2026-12-30：新 host 窗户模式的手动段日志以 "[窗户] 手动 ..." 开头（不是 [gate]），
+        # 旧控制台必须同样识别，否则 I/U/O 会以为还不在手动段而不注入。
+        if "[gate]" not in s and "[窗户]" not in s:
             return
         old = self.stage
-        if ("段 manual" in s) or ("── 手动段" in s) or ("★ 手动段:" in s):
+        if ("段 manual" in s) or ("── 手动段" in s) or ("★ 手动段:" in s) or ("[窗户]" in s and "手动" in s):
             self.stage, self.manual_ok, self.commit_ok = "manual", True, False
         elif ("按 **Y** 冲刺" in s) or ("按 G 冲刺" in s) or ("按 G " in s and "冲刺" in s):
             self.stage, self.manual_ok, self.commit_ok = "commit", False, True
