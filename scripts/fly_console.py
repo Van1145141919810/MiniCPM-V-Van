@@ -546,7 +546,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             st["det_done"] = None
             if _r is not None:
                 print("▌ 看图（%s）端到端 %.0f ms" % (_tag, (time.time() - _t0) * 1000), flush=True)
-        k = keys.get()
+        # 2026-12-30：O 自动接近期间按到 I/U/T/数字等本地键，先把键存起来，
+        # 等 O 停稳（含 DEADMAN）后由主循环按原语义处理，避免把 I 当普通字符发给飞机或吞掉 T。
+        if st.get("defer"):
+            k = st["defer"].pop(0)
+        else:
+            k = keys.get()
         if k is None:
             time.sleep(0.01)
             continue
@@ -564,14 +569,23 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 print("\n▌ 退出控制台（飞机保持当前状态）")
                 break
             if k in "iubogt" or (k.isdigit() and k != "0"):
-                print("▌ 环视正在停：这个键先不处理，等它停完再按", flush=True)
-                continue
+                # 2026-12-30：等环视真正停下后继续处理这个键（I 可立即重新检测 / T 可交接），
+                # 不再要求用户再按一次。
+                _t0 = time.time()
+                while st.get("sweep_active") and time.time() - _t0 < 1.5:
+                    time.sleep(0.02)
+                print("▌ 环视已停：继续处理按键 %r" % k, flush=True)
             # 其它键（l / w a s d r f q e / 空格 / ...）→ 走下面的正常处理（透传给飞机）
         if k == "\x1b":
             print("\n▌ 退出控制台（飞机保持当前状态）")
             break
         # ---- I：检测 ----
         if k == "i":
+            # 2026-12-30：T 交接后（新 host 窗户流程）不能再靠 I 重置 handoff；
+            # 交接前随时按 I 都会重新取图检测，不受影响。
+            if st.get("handoff"):
+                print("\n▌ 已交接给窗户流程：不再用远距 I 检测；请在 B 检测窗口点选，A 按 K+回车确认", flush=True)
+                continue
             if st.get("det_busy"):
                 print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
                 continue
@@ -772,17 +786,25 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if moving:
                 th = threading.Thread(target=_inject_w, daemon=True)
                 th.start()
+
+            def _o_key(ch):
+                """O 期间的按键：Esc/L/X 等立即透传；I/U/O/B/G/T/数字 属于本控制台，
+                等 O 停稳后再交主循环处理（避免把 T 和最后的 w 拼在同一批里被新 host 丢掉）。"""
+                if ch == "\x1b":
+                    st["quit"] = True
+                    return
+                if ch in "iubogt" or (ch.isdigit() and ch != "0"):
+                    st.setdefault("defer", []).append(ch)
+                    return
+                if ch and ch != "?" and live:
+                    flight.send(ch)
+
             try:
                 while True:
                     kk = keys.get()
                     if kk:
-                        if kk == "\x1b":
-                            st["quit"] = True
-                            reason = "Esc 退出"
-                            break
+                        _o_key(kk)
                         reason = "按键 %r 中断" % kk
-                        if kk != "?" and live:
-                            flight.send(kk)
                         break
                     if time.time() - t_start > max_appr:
                         reason = "超时(%.0f s)" % max_appr
@@ -824,13 +846,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         if _okk:
                             break
                     if _okk:
-                        if _okk == "\x1b":
-                            st["quit"] = True
-                            reason = "Esc 退出"
-                        else:
-                            reason = "按键 %r 中断" % _okk
-                            if _okk != "?" and live:
-                                flight.send(_okk)
+                        _o_key(_okk)
+                        reason = "按键 %r 中断" % _okk
                         break
                     if "err" in _ores:
                         reason = "YOLO 检测失败: %s: %s" % (
@@ -863,10 +880,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 if _st == "key":
                                     print("▌   ★ 盲走被 %r 打断（已停）" % _kk, flush=True)
                                     # 2026-12-24: 以前这里把打断的键吞掉了（按 L 没转发 → 不降落）
-                                    if _kk == "\x1b":
-                                        st["quit"] = True
-                                    elif _kk and _kk != "?":
-                                        flight.send(_kk)
+                                    _o_key(_kk)
                             reason += "；已按最后估距盲走 %.1f m" % need
                         break
                     if ok and wpx >= stop_px:
