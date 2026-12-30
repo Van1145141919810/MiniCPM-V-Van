@@ -783,7 +783,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     st = {"cands": None, "tracker": None, "sel": None, "idx": 0,
           "frame": None, "t_sel": 0.0, "quit": False, "t_adv": 0.0, "handoff": False,
           "handoff_pending": False, "t_phase": None, "t_sent_t": 0.0,
-          "far_stop_needed": False, "far_space_t": 0.0,
+          "far_stop_needed": False, "far_space_t": 0.0, "stop_retry_allowed": False,
           "frame_meta": None, "det_busy": False, "det_done": None}
 
     def grab():
@@ -927,7 +927,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     def _clear_far_selection(text):
         st.update({"cands": None, "tracker": None, "sel": None, "handoff": True,
                    "handoff_pending": False, "t_phase": None,
-                   "far_stop_needed": False, "far_space_t": 0.0})
+                   "far_stop_needed": False, "far_space_t": 0.0,
+                   "stop_retry_allowed": False})
         try:
             _w, _h = ((st["frame"].shape[1], st["frame"].shape[0])
                       if st["frame"] is not None else (1920, 1080))
@@ -945,14 +946,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if flight.far_stopped_t >= float(st.get("t_stop_wait_from", now)) - 0.05:
                 st["t_phase"] = "handoff_wait"
                 st["t_sent_t"] = now
+                st["stop_retry_allowed"] = False
                 flight.send("t")
                 print("\n▌ T：已确认远距停稳 → 单独发 t；等待宿主进入窗户流程"
                       "（确认前保留远距选择、不再发方向）", flush=True)
             elif now > float(st.get("t_stop_wait_deadline", now + 1.5)):
                 st["t_phase"] = None
                 st["handoff_pending"] = False
+                st["stop_retry_allowed"] = True
                 print("\n▌ T：1.5 s 内没看到『远距已停发/stop』回显 → 未发 t；"
-                      "选择保留，请先停稳/确认后重按 T", flush=True)
+                      "选择保留；重按 T 会重新发一次空格再等停稳", flush=True)
         elif phase == "handoff_wait":
             if flight.window_check_ok:
                 # 独立 check 的 bench 接受 T 时静默，没有 B 窗口/窗户阶段回显；
@@ -1301,6 +1304,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             o_warned = [False]
             st["far_stop_needed"] = False
             st["far_space_t"] = 0.0
+            st["stop_retry_allowed"] = False
             try:
                 start_seq = (st.get("frame_meta") or {}).get("seq")
             except Exception:
@@ -1461,7 +1465,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                   "；请重按 I 重新检测后再 O")
                         break
                     if (moving and sender is not None and sender.p_sent
-                            and flight.far_stopped_t > round_wall):
+                            and flight.far_stopped_t > max(round_wall, flight.far_enabled_t)):
                         # 机载窗户回执失效/0.3s 方向断流/超时/人工接管后会主动停远距；
                         # 地面必须同步停发，不能继续对已停的会话发方向。
                         reason = ("机载远距已停发（回执失效/断流/超时/接管）—— 已同步停发；"
@@ -1744,22 +1748,31 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             confirmed = bool(float(st.get("far_space_t", 0)) > 0
                              and flight.far_stopped_t >= float(st.get("far_space_t", 0)) - 0.05)
             if need_stop and not confirmed:
+                retry_space = bool(st.get("stop_retry_allowed"))
                 st["handoff_pending"] = True
                 st["t_phase"] = "stop_wait"
                 st["t_stop_wait_deadline"] = soon + 1.5
-                if float(st.get("far_space_t", 0)) > 0:
+                st["stop_retry_allowed"] = False
+                if float(st.get("far_space_t", 0)) > 0 and not retry_space:
                     st["t_stop_wait_from"] = float(st["far_space_t"])
                     print("\n▌ T：此前已发过空格，正在等『远距已停发/stop』回显；"
                           "确认停稳后再单发 t（不重复发空格）", flush=True)
                 else:
                     flight.send(" ")            # 单独一次空格；不带 t
                     st["far_space_t"] = time.time()
-                    st["t_stop_wait_from"] = st["far_space_t"]
-                    print("\n▌ T：先停发送线程、发一次空格；等停稳回显后再单独发 t", flush=True)
+                    # 接受 T 按下之后到达的任何停发回显（含上一次空格的迟到回显），
+                    # 避免“宿主其实已停、空格回执晚到”时反复等不到第二次回显。
+                    st["t_stop_wait_from"] = min(float(st["far_space_t"]), soon)
+                    if retry_space:
+                        print("\n▌ T：上一次 1.5 s 内没看到停稳回显，已重新发一次空格；"
+                              "等停稳回显后再单独发 t", flush=True)
+                    else:
+                        print("\n▌ T：先停发送线程、发一次空格；等停稳回显后再单独发 t",
+                              flush=True)
                 continue
             # 远距从未启动，或空格后的停稳已确认：允许直接单发 t（直接测近端也走这里）
             st.update({"handoff_pending": True, "t_phase": "handoff_wait",
-                       "t_sent_t": soon})
+                       "t_sent_t": soon, "stop_retry_allowed": False})
             flight.send("t")
             print("\n▌ T 已单独发 t；等待宿主进入窗户流程。确认前保留远距选择、"
                   "不再发方向；失败不会自动恢复前进", flush=True)
