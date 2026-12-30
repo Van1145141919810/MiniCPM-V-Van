@@ -378,7 +378,7 @@ echo  [2/4] 停隧道 8080/5568
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' -or $_.CommandLine -like '*-L 5568*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo.
 echo  [3/4] 停飞机端 tmux uav 及相关进程
-%SSH% "tmux kill-session -t uav 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; pkill -f window_live.py 2>/dev/null; pkill -f window_handheld.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f stage14_mission.py 2>/dev/null; pkill -f micovio.py 2>/dev/null; echo    飞机端已停"
+%SSH% "tmux kill-session -t uav 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; pkill -f '^python3 .*window_live.py' 2>/dev/null; pkill -f '^python3 .*window_handheld.py' 2>/dev/null; pkill -f '^python3 .*flight_monitor.py' 2>/dev/null; pkill -f '^python3 .*run_vision.py' 2>/dev/null; pkill -f '^python3 .*stage14_mission.py' 2>/dev/null; pkill -f '^python3 .*micovio.py' 2>/dev/null; echo    飞机端已停"
 echo.
 echo  [4/4] 状态
 call :probe
