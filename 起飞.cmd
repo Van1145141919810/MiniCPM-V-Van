@@ -46,6 +46,7 @@ echo     4  起飞          打开普通 SSH 前台终端，执行 ~/fly.sh（网页先生成脚本）
 echo.
 echo   【四、看】
 echo     C  纯查看       只开识别（不跑 ~/fly.sh、不解锁、不发设定点）：网页=远距旧框，B 窗口=文豪近端框/点选
+echo     D  文豪手持     只读手持验证：约50m远距跟踪→~12m双目交接→4m试算（先停 C；不飞）
 echo     8  看状态        tmux / 端口 / GCS 进程
 echo     7  看监控网页    重开隧道(8080+5568) + 浏览器 127.0.0.1:8080
 echo.
@@ -76,6 +77,7 @@ if "%M%"=="9" goto vlm
 if /i "%M%"=="A" goto adv
 if /i "%M%"=="B" goto winseg
 if /i "%M%"=="C" goto viewonly
+if /i "%M%"=="D" goto handheld
 echo.
 echo   输入「%M%」不认识。请按上面列出的编号/字母。
 ping -n 3 127.0.0.1 >nul
@@ -191,10 +193,10 @@ echo   纯查看：只识别窗户，不执行 ~/fly.sh、不解锁、不发设定点
 echo  ============================================================
 echo.
 echo  [1/5] 飞机端：窗户桥 + 网页监控（没在跑才起）
-%SSH% "source /opt/ros/noetic/setup.bash; source /home/visbot/ros_ws/devel/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; cd ~/UAV_micovio; if pgrep -f '^python3 .*window_live.py air --live' >/dev/null 2>&1; then echo    OK 窗户桥已在跑（复用）; else nohup python3 -u window_live.py air --live > /tmp/window_view.log 2>&1 & sleep 2; echo    已起窗户桥（后台等待 5568）; fi; if pgrep -f '^python3 .*flight_monitor.py' >/dev/null 2>&1; then echo    OK 网页监控已在跑（复用）; else nohup python3 -u flight_monitor.py > /tmp/flight_monitor_view.log 2>&1 & sleep 2; echo    已起网页监控（8080）; fi"
+%SSH% "source /opt/ros/noetic/setup.bash; source /home/visbot/ros_ws/devel/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; pkill -f '^python3 .*window_handheld.py' 2>/dev/null; cd ~/UAV_micovio; if pgrep -f '^python3 .*window_live.py air --live' >/dev/null 2>&1; then echo    OK 窗户桥已在跑（复用）; else nohup python3 -u window_live.py air --live > /tmp/window_view.log 2>&1 & sleep 2; echo    已起窗户桥（后台等待 5568）; fi; if pgrep -f '^python3 .*flight_monitor.py' >/dev/null 2>&1; then echo    OK 网页监控已在跑（复用）; else nohup python3 -u flight_monitor.py > /tmp/flight_monitor_view.log 2>&1 & sleep 2; echo    已起网页监控（8080）; fi"
 echo.
 echo  [2/5] 停旧的本机 GCS（避免 tunnel 重启时把它打断）
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*window_handheld*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo.
 echo  [3/5] 笔记本 SSH 隧道（8080 网页 + 5568 检测）
 call :tunnel
@@ -222,6 +224,62 @@ echo       网页生成 check 版 ~/fly.sh → 按 4 选 1（A 终端）或 2（远距控制台）；
 echo       交接后在 B 窗口 SELECT 鼠标点目标窗格（或按数字 1/2..），READY 后 K + 回车。
 echo  ============================================================
 echo.
+pause & goto menu
+
+rem ============================================================
+rem  D. 文豪手持（只读：约 50m → 12m → 4m 试算）
+rem ============================================================
+:handheld
+echo.
+echo  ============================================================
+echo   文豪手持（只读）：手持选窗 + 左右双目对照 + 50m→12m→4m 试算
+echo  ============================================================
+echo   会先停掉当前 C 纯查看（本地 GCS/控制台/隧道 + 飞机 window_live/flight_monitor）
+echo   不启动飞控任务、不 arm、不发控制指令；请先拆桨、保持未解锁。
+echo.
+echo  [1/5] 检查飞机端手持文件与是否有飞行任务
+%SSH% "cd ~/UAV_micovio && test -f window_handheld.py && test -f tools/window_handheld_ui.py && test -f tools/window_far.py && test -f scripts/start_window_handheld.sh || { echo     x 飞机端缺少手持文件（window_handheld.py/tools/window_handheld_ui.py/tools/window_far.py/scripts/start_window_handheld.sh）; exit 3; }; if tmux has-session -t uav 2>/dev/null; then echo     x tmux 会话 uav 还在：请先按 5 收尾; exit 4; fi; if pgrep -f '^python3 .*stage14_mission.py' >/dev/null 2>&1; then echo     x 检测到飞行任务在跑：请先落地并按 5 收尾; exit 5; fi; echo     OK 手持文件齐全，无飞行任务"
+if errorlevel 1 (
+  echo    x 检查失败：按上面提示处理
+  pause & goto menu
+)
+echo.
+echo  [2/5] 停当前纯查看（本地 GCS/控制台/隧道 + 飞机旧图传/网页监控）
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*window_handheld*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | Where-Object { $_.CommandLine -like '*fly_console.py*' -or $_.CommandLine -like '*window_handheld.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' -or $_.CommandLine -like '*-L 5568*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+%SSH% "pkill -f '^python3 .*window_live.py' 2>/dev/null; pkill -f '^python3 .*flight_monitor.py' 2>/dev/null; pkill -f '^python3 .*window_handheld.py' 2>/dev/null; echo     飞机端旧图传/监控/旧手持已停"
+timeout /t 2 /nobreak >nul
+echo.
+echo  [3/5] 5568 隧道 + 机载采集（只读；新窗口 A）
+start "" /min ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes -N -L 127.0.0.1:5568:127.0.0.1:5568 %DRONE%
+timeout /t 2 /nobreak >nul
+start "文豪手持 - 机载采集(只读)" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE% "source /opt/ros/noetic/setup.bash; source /home/visbot/ros_ws/devel/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; cd ~/UAV_micovio && bash scripts/start_window_handheld.sh air --live"
+echo     机载采集窗口已弹出；等它显示「等候笔记本连接」...
+timeout /t 7 /nobreak >nul
+echo.
+echo  [4/5] 笔记本：文豪手持地面端（--full 全程；新窗口 B）
+set "HH=%~dp0..\_ref\UAV_window_handheld"
+set "PLUG=%~dp0..\window_plugin_e51\inspection.py"
+if not exist "%HH%\window_handheld.py" (echo    x 找不到 %HH%\window_handheld.py & pause & goto menu)
+if not exist "%PLUG%" (echo    x 找不到巡检插件 %PLUG% & pause & goto menu)
+if not exist "%~dp0..\MiniCPM-V\src\mcpv\tracker_adv.py" (echo    x 找不到 WINDOW_FAR_SRC 的 tracker_adv.py & pause & goto menu)
+set "GLASS_ENGINE=torch"
+set "GLASS_OVERLAP=1"
+set "GLASS_WEIGHT=%~dp0..\window_plugin_e51\yolo26_dsE1280.pt"
+set "GLASS_LSD_REFIT=0"
+set "PYTHONPATH=%HH%"
+set "WINDOW_FAR_SRC=%~dp0..\MiniCPM-V\src\mcpv"
+start "文豪手持 - 选窗/双目/试算(只读)" /D "%HH%" cmd /k %PYW% window_handheld.py ground --live --full --window-width 1.5 --plugin %PLUG%
+echo.
+echo  [5/5] 已启动；怎么看：
+echo     - 笔记本窗口标题 "Window inspection - HANDHELD / NO CONTROL"；左图点黄色框（约 50m 开始）
+echo     - 远段看 HIGH / LOW / COAST / 丢失；走到约 12m 停稳等自动交双目（连续两次测距）
+echo     - 看到「抵近试算」后继续走近，观察 4m 到位；C 清空重选，Esc 关笔记本窗口
+echo     - 机载采集窗口最后按 Ctrl+C 结束；回到纯查看按 C（会自动停手持）；按 5 可全部收尾
+echo     - 只读：不 arm、不发控制指令；飞机仍为未解锁状态
+echo     - 若地面窗口报握手/连接失败：等机载窗口出现「等候笔记本连接」后再按 D 重试
+echo  ============================================================
 pause & goto menu
 
 rem ============================================================
@@ -312,14 +370,15 @@ echo   收尾：落地上锁后再停
 echo  ============================================================
 echo.
 echo  [1/4] 停笔记本 GCS/窗户 + 旧回退服务
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*winseg_worker*' -or $_.CommandLine -like '*yolo_worker*' -or $_.CommandLine -like '*vlm_bridge*' -or $_.CommandLine -like '*vlm_advisor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*window_handheld*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*winseg_worker*' -or $_.CommandLine -like '*yolo_worker*' -or $_.CommandLine -like '*vlm_bridge*' -or $_.CommandLine -like '*vlm_advisor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | Where-Object { $_.CommandLine -like '*fly_console.py*' -or $_.CommandLine -like '*window_handheld.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo    已停（本来没在跑就忽略）
 echo.
 echo  [2/4] 停隧道 8080/5568
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' -or $_.CommandLine -like '*-L 5568*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo.
 echo  [3/4] 停飞机端 tmux uav 及相关进程
-%SSH% "tmux kill-session -t uav 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; pkill -f window_live.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f stage14_mission.py 2>/dev/null; pkill -f micovio.py 2>/dev/null; echo    飞机端已停"
+%SSH% "tmux kill-session -t uav 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; pkill -f window_live.py 2>/dev/null; pkill -f window_handheld.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f stage14_mission.py 2>/dev/null; pkill -f micovio.py 2>/dev/null; echo    飞机端已停"
 echo.
 echo  [4/4] 状态
 call :probe
