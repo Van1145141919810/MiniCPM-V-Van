@@ -1,14 +1,17 @@
 @echo off
 chcp 936 <nul >nul 2>&1
 cd /d "%~dp0"
-title 起飞助手 - 地面检测模式
+title 起飞助手 - 窗户检测 / MicoVIO（UAV_window）
 setlocal EnableExtensions
 
 set "KEY=%USERPROFILE%\.ssh\dsh_drone"
 set "DRONE=visbot@192.168.2.20"
 set "PY=C:\miniforge3\envs\mcpv\python.exe"
+set "PYW=C:\miniforge3\envs\dinov2\python.exe"
 set "HF_HOME=%~dp0.hf"
 set "HF_ENDPOINT=https://hf-mirror.com"
+set "WINL=%~dp0..\_ref\UAV_window"
+set "KIT=%~dp0..\window_plugin_e51"
 set "S14L=%~dp0..\_ref\s14"
 set "SSH=ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE%"
 set "ADV_PORT=8093"
@@ -26,31 +29,33 @@ cls
 call :probe
 echo.
 echo  ============================================================
-echo    起飞助手   地面检测模式（笔记本跑检测 + 大模型给建议）
+echo    起飞助手   窗户检测 / MicoVIO（UAV_window b61e354）
 echo  ============================================================
 echo     笔记本 %GCSIP%        飞机 192.168.2.20
-echo     现在在跑： 检测 %P8091%   隧道 %P8080%   新YOLO %P8098%   老模型 %P8099%
+echo     现在在跑： 网页隧道 %P8080%   检测隧道 %P5568%
 echo  ============================================================
-echo   【一、准备】  （每次开机先做这两步）
-echo     1  环境检查      ping / SSH / 谁在发设定点
-echo     2  准备飞行      一键起好：关抢占 + 飞机桥 + 检测 + 新 YOLO + 监控 + 网页（约 20 秒）
+echo   【一、准备】
+echo     1  环境检查      ping / SSH / 两端 UAV_window 版本 / 本地插件
+echo     2  准备飞行      隧道(8080+5568) + 飞机 start_all(窗户/MicoVIO) + 笔记本窗户 GCS
 echo.
-echo   【二、飞之前】  （可选，但建议至少跑一次 3）
-echo     3  参数预览      dry-run：只打印生效参数，不飞
-echo     6  流程演练      sim：不接飞机，练手（约 45 秒）
+echo   【二、飞之前】
+echo     3  静态自检      本地插件预热 + 机载 dry-run（不解锁、不发设定点）
 echo.
 echo   【三、飞】
-echo     4  起飞          飞行控制台（I 单帧 / U 环视 / O 接近到观察位 / T 交接；巡逻也在里面：档案勾了巡逻就自动带）
+echo     4  起飞          打开普通 SSH 前台终端，执行 ~/fly.sh（网页先生成脚本）
 echo.
 echo   【四、看】
-echo     8  看状态        卡住时先看这个：回包 Hz / 检测日志 / tmux
-echo     7  看监控网页    重开隧道和浏览器
-echo     9  编号建议      旧 VLM：在候选里挑一个（可选）
-echo     A  方向顾问      新 VLM：给"往哪边飞"的方向（可选，端口 %ADV_PORT%）
-echo     B  老模型服务  仅 --legacy 回退用（SegFormer+GDINO，8099，加载 20~60 秒）
+echo     8  看状态        tmux / 端口 / GCS 进程
+echo     7  看监控网页    重开隧道(8080+5568) + 浏览器 127.0.0.1:8080
 echo.
 echo   【五、收尾】
-echo     5  收尾          飞完/收工：停飞机 + 检测 + 隧道 + 所有 VLM
+echo     5  收尾          停笔记本 GCS/隧道 + 飞机 tmux 会话 uav
+echo.
+echo   【旧红点/旧 VLM（新窗户流程不用）】
+echo     6  旧红点演练    旧 stage14 sim/run_sim.py
+echo     9  编号建议      旧 VLM（仅旧红点 GCS）
+echo     A  方向顾问      旧 VLM（仅旧红点 GCS）
+echo     B  老模型服务    仅 --legacy 回退用
 echo  ============================================================
 echo     0  退出
 echo.
@@ -86,11 +91,23 @@ echo    OK  ping 通（本机 %GCSIP% --^> 飞机 192.168.2.20）
 %SSH% "echo    OK SSH 通"
 if errorlevel 1 goto nossh
 echo.
-echo  ========== 2. 谁在发设定点 ==========
-%SSH% "bash ~/cpmvbyhuang/free_setpoints.sh --status"
+echo  ========== 2. 飞机端 UAV_window ==========
+%SSH% "if [ -d ~/UAV_window ]; then cd ~/UAV_window && echo    OK ~/UAV_window && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_window（需与笔记本同为 b61e354）; fi"
+echo    期望版本：b61e354（feat/window-localization，含 MicoVIO + 窗户入口）
+echo    注意：新流程用 MicoVIO 做 XYZ；准备时 start_all 会自动停止原生 VINS 和旧控制节点，不再检查 VINS / free_setpoints。
 echo.
-echo    期望看到  Publishers: None
-echo    如果有人在发（Publishers 后面不是 None），回到菜单按 2 准备飞行会自动关掉。
+echo  ========== 3. 本地 UAV_window / 插件 / Python ==========
+if exist "%WINL%\window_live.py" (echo    OK %WINL%\window_live.py) else (echo    x 找不到 %WINL%\window_live.py)
+if exist "%WINL%\gcs_gate.py" (echo    OK %WINL%\gcs_gate.py) else (echo    x 找不到 %WINL%\gcs_gate.py)
+if exist "%KIT%\inspection.py" (echo    OK %KIT%\inspection.py) else (echo    x 找不到 %KIT%\inspection.py)
+if exist "%KIT%\quad_extract.py" (echo    OK %KIT%\quad_extract.py) else (echo    x 找不到 %KIT%\quad_extract.py)
+if exist "%KIT%\onnx_detect.py" (echo    OK %KIT%\onnx_detect.py) else (echo    x 找不到 %KIT%\onnx_detect.py)
+if exist "%KIT%\yolo26_dsE1280.pt" (echo    OK %KIT%\yolo26_dsE1280.pt) else (echo    x 找不到 %KIT%\yolo26_dsE1280.pt)
+if exist "%PYW%" (echo    OK GCS Python %PYW%) else (echo    x 找不到 GCS Python %PYW%)
+echo    插件版本：e51caf38（首轮基线；含 lsd_box_to_quad，宿主默认 GLASS_LSD_REFIT=0）
+echo.
+echo  ========== 4. 当前 tmux ==========
+%SSH% "tmux ls 2>/dev/null || echo    没有"
 echo.
 pause & goto menu
 
@@ -115,132 +132,106 @@ echo.
 pause & goto menu
 
 rem ============================================================
-rem  2. 准备飞行
+rem  2. 准备飞行（新流程）
 rem ============================================================
-:winseg
-echo.
-echo   老模型服务（SegFormer + GroundingDINO，127.0.0.1:8099）
-echo   只有用 --legacy 回退时才需要；加载约 20~60 秒。
-echo.
-call "%~dp0start_winseg.bat"
-pause & goto menu
-
 :prep
 echo.
 echo  ============================================================
-echo   准备飞行：一次把 6 件事做完（约 20 秒；不再等大模型加载）
+echo   准备飞行：窗户检测 / MicoVIO（新流程）
 echo  ============================================================
 echo.
-echo  [1/6] 关闭抢占设定点的栈（保留 VINS）
-%SSH% "bash ~/cpmvbyhuang/free_setpoints.sh"
+echo  [1/4] 飞机端拉起 UAV_window（窗户 + micovio）
+echo        会停止原生 VINS 和竞争的原厂规划控制节点；不改飞控参数。
+%SSH% "cd ~/UAV_window && bash scripts/start_all.sh --gcs %GCSIP% --target window --localization micovio -y"
+if errorlevel 1 (
+  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_window 版本 b61e354、UART2=921600）
+  pause & goto menu
+)
 echo.
-echo  [2/6] 飞机桥切到 gate_gcs，回包发回笔记本 %GCSIP%
-%SSH% "bash ~/cpmvbyhuang/start_vision_gcs.sh %GCSIP%"
+echo  [2/4] 笔记本 SSH 隧道（网页 8080 + 检测 5568）
+call :tunnel
 echo.
-:picksim
-echo  ------------------------------------------------------------
-echo    这一步选"飞机要不要跟我动"：
-echo      1 = 只检测不驱动（SIM，练手/只看画面，飞机不会动）
-echo      2 = 驱动飞机（REAL，真飞用这个）
-echo  ------------------------------------------------------------
-set "MODE="
-set "GMODE="
-set /p MODE=  选 1 或 2（直接回车 = 1）:
-if not defined MODE set "MODE=1"
-if "%MODE%"=="1" set "GMODE=1"
-if "%MODE%"=="2" set "GMODE=2"
-if not defined GMODE goto picksim_setdefault
-goto picksim_done
-:picksim_setdefault
-set "GMODE=1"
-:picksim_done
-echo    地面模式 = --mode %GMODE%
+echo  [3/4] 笔记本窗户 GCS（检测窗口；先停旧的 gcs_gate/window_live/yolo_worker）
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*yolo_worker*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
+start "笔记本窗户检测 - 点画面选窗" cmd /k "%~dp0start_gcs_window.bat"
+echo    已启动（GCS 在独立窗口；检测画面会弹出，别关）。
+timeout /t 5 /nobreak >nul
 echo.
-echo  [3/6] 笔记本起地面检测（每目 1920x1080，--scale 1.0）
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
-if not exist "%S14L%\gcs_gate.py" (echo    x 找不到 %S14L%\gcs_gate.py & pause & goto menu)
-start "笔记本检测 - 别关" /min "%~dp0start_gcs.bat" %GMODE%
-echo    已启动（最小化窗口，别关它）
-timeout /t 8 /nobreak >nul
-echo.
-echo  [4/6] 笔记本起新模型服务（YOLO 8098，约 5 秒）
-call "%~dp0start_yolo.bat"
-echo.
-echo  [5/6] 飞机监控网页
-%SSH% "bash ~/cpmvbyhuang/start_monitor.sh"
-echo.
-echo  [6/6] 打开网页
-call :openweb
+echo  [4/4] 打开网页
+call :openweb_no_tunnel
 echo.
 echo  ============================================================
-echo   起好了。下面 4 条按顺序对一遍，全对再去按 4 起飞：
-echo     1. 网页「机况检查」全绿（geometric_controller 未运行）
-echo     2. 「识别画面」有图（来自笔记本 8091）
-echo     3. 「起飞配置」选档案：演示优化
-echo     4. 回到本菜单按 8，看回包 Hz 应为 10~15
+echo   起好了。按顺序做：
+echo     1. 网页「起飞配置」选「窗户」、定位源「micovio」、模式先选 check（拆桨联调）
+echo        或核对后切 drive；核对 4 m 停靠/高度/限制，预览并生成 ~/fly.sh。
+echo     2. 回到本菜单按 4 打开普通 SSH 前台终端，执行 ~/fly.sh。
+echo     3. 按 T；笔记本检测画面显示 SELECT 后点击目标大窗内部；再回 SSH 终端。
+echo     4. 等 READY，核对同一格/实测垂距/方向；按 K 后 1.5 秒内回车。
+echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
+echo     （A = 机载键盘前台；B = 笔记本窗户检测画面点击；不要用旧 fly_console 的 I/U/O）
 echo  ============================================================
 echo.
 pause & goto menu
 
 rem ============================================================
-rem  3. 参数预览
+rem  3. 静态自检
 rem ============================================================
 :dryrun
 echo.
-echo  参数预览（dry-run）：只打印生效参数，不会让飞机动。
+echo  静态自检（不解锁、不发飞行设定点）
 echo.
-set "SITE="
-set /p SITE=  档案名（直接回车 = 演示优化）:
-if not defined SITE set "SITE=演示优化"
+if not exist "%WINL%\window_live.py" (echo    x 找不到 %WINL%\window_live.py & pause & goto menu)
+if not exist "%KIT%\inspection.py" (echo    x 找不到 %KIT%\inspection.py & pause & goto menu)
+set "GLASS_ENGINE=torch"
+set "GLASS_OVERLAP=1"
+set "GLASS_WEIGHT=%KIT%\yolo26_dsE1280.pt"
+set "PYTHONIOENCODING=gbk:replace"
+pushd "%WINL%"
+"%PYW%" window_live.py ground --plugin "%KIT%\inspection.py" --dry-run --check-plugin
+popd
 echo.
-%SSH% "bash ~/cpmvbyhuang/dryrun.sh '%SITE%'"
+echo  ========== 机载静态检查 ==========
+%SSH% "cd ~/UAV_window && python3 window_live.py air --dry-run && python3 stage14_mission.py --sites-dir config --site window_4m --window-live check --micovio --dry-run"
 echo.
-echo  重点看：巡逻档案会在前面多打「巡逻路线 / 总航程 / 扫描」；其余看 模式 / 高度 / 水平范围 / 阶段包络速度。数字不对就别飞。
-echo.
+echo  说明：这里只验证插件预热/推理和机载参数；UART2 与融合实物检查在准备/起飞预检里做。
 pause & goto menu
 
 rem ============================================================
-rem  4. 起飞
+rem  4. 起飞（A 终端）
 rem ============================================================
 :fly
 echo.
 echo  ============================================================
-echo   起飞
+echo   起飞：新流程（A = 普通 SSH 前台；B = 笔记本窗户检测）
 echo  ============================================================
-echo    前提（缺一步都飞不起来）：
-  echo      1) [选 2 真动才需要] 网页里点过「生成 fly.sh」，而且没超过 60 秒
-  echo      2) [选 2 真动才需要] 下面弹出的新窗口里，输入 yes 再回车
-echo      3) 你手上有遥控器，随时能接管
-  echo      4) [要飞巡逻] 网页「起飞配置」勾「启用巡逻」+ 填航点 + 保存档案
+echo    前提（缺一步都不行）：
+echo      1) 已在网页选「窗户」+ 定位源 micovio + check/drive，并生成 ~/fly.sh
+echo      2) 真飞前先拆桨联调通过（check）；真飞在网页切 drive 重新生成
+echo      3) 手上有独立遥控器，随时能接管
+echo      4) 飞手确认场地净空；实飞不要在 tmux/后台/重定向里跑
 echo.
-echo    飞完记得回本菜单按 5 收尾，否则飞机上的进程一直挂着。
+echo    A 终端会连接飞机普通 SSH（端口转发已在菜单 2 的后台隧道里）。
+echo    注意：A 里输入 ~/fly.sh 后，按脚本提示操作；drive 模式下输入大写 FLY 后，
+echo          预检通过会自动切 OFFBOARD、解锁、起飞。
 echo  ============================================================
-echo    注入模式：
-  echo      1 = dry-run：完全不动飞机 —— 不跑 fly.sh、不 arm、不起飞；O 只打印（U 环视要真动） ^<-- 先试这个
-  echo      2 = 真动：跑 fly.sh（arm + 起飞）+ 真的注入按键（要再输 MOVE 确认）
-  echo          （档案勾了「启用巡逻」→ 网页生成的 fly.sh 自动带 --patrol-live：巡逻+红点追踪一体）
+echo    1 = 只打开 A 终端（进入后自己输入 ~/fly.sh；推荐先核对）
+echo    2 = 打开 A 终端并直接执行 ~/fly.sh（仍需在终端里输入大写 FLY）
 echo  ============================================================
-echo.
 set "DM="
-set /p DM=  选 1 / 2（直接回车 = 1）: 
+set /p DM=  选 1 / 2（直接回车 = 1）:
 if not defined DM set "DM=1"
 if "%DM%"=="2" goto fly_move
-start "飞行 - I 检 / U 环视 / O 接近 / T 交接" cmd /k "%PY%" scripts\fly_console.py --live
+start "起飞 A 终端 - 输入 ~/fly.sh" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE%
 echo.
-echo    新窗口已弹出。这个菜单窗口留着别关，方便飞完收尾。
+echo    新窗口已弹出（A 终端）。这个菜单窗口留着别关，飞完按 5 收尾。
 echo.
 pause & goto menu
 
 :fly_move
+start "起飞 A 终端 - 执行 ~/fly.sh" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE% "bash ~/fly.sh"
 echo.
-echo  *** 真动模式：U 环视会真的原地转（每档 45°，找窗）；O 自动接近到观察位 ≈5.5 m 停（也会真的动）***
-echo  确认：螺旋桨状态 / 场地清空 / 随时能按 L 降落、X 停桨
-set "OK="
-set /p OK=  输入 MOVE 回车确认（其它 = 取消）: 
-if /i not "%OK%"=="MOVE" (echo    已取消 & timeout /t 3 /nobreak >nul & goto menu)
-start "飞行 - I 检 / U 环视（真动）/ O 接近 / T 交接" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
-echo.
-echo    新窗口已弹出（真动模式）。这个菜单窗口留着别关。
+echo    新窗口已弹出并执行 ~/fly.sh；按终端提示输入大写 FLY。这个菜单窗口留着别关。
 echo.
 pause & goto menu
 
@@ -250,57 +241,48 @@ rem ============================================================
 :stop
 echo.
 echo  ============================================================
-echo   收尾：把所有东西停掉
+echo   收尾：落地上锁后再停
 echo  ============================================================
 echo.
-echo  [1/4] 停笔记本上的 飞行控制台 + 模型服务(YOLO/老) + VLM
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*winseg_worker*' -or $_.CommandLine -like '*yolo_worker*' -or $_.CommandLine -like '*vlm_bridge*' -or $_.CommandLine -like '*vlm_advisor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+echo  [1/4] 停笔记本 GCS/窗户 + 旧回退服务
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*fly_console*' -or $_.CommandLine -like '*winseg_worker*' -or $_.CommandLine -like '*yolo_worker*' -or $_.CommandLine -like '*vlm_bridge*' -or $_.CommandLine -like '*vlm_advisor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo    已停（本来没在跑就忽略）
 echo.
-echo  [2/4] 停飞机上的三个进程
-%SSH% "pkill -f vision_bridge.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; echo    飞机端已停"
+echo  [2/4] 停隧道 8080/5568
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' -or $_.CommandLine -like '*-L 5568*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 echo.
-echo  [3/4] 停笔记本检测
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; '    已停 PID ' + $_.ProcessId }" 2>nul
+echo  [3/4] 停飞机端 tmux uav 及相关进程
+%SSH% "tmux kill-session -t uav 2>/dev/null; tmux kill-session -t vision 2>/dev/null; tmux kill-session -t monitor 2>/dev/null; pkill -f window_live.py 2>/dev/null; pkill -f flight_monitor.py 2>/dev/null; pkill -f run_vision.py 2>/dev/null; pkill -f stage14_mission.py 2>/dev/null; pkill -f micovio.py 2>/dev/null; echo    飞机端已停"
 echo.
-echo  [4/4] 关监控隧道
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; '    已关 PID ' + $_.ProcessId }" 2>nul
-echo.
+echo  [4/4] 状态
 call :probe
 echo  ============================================================
-echo   现在还在跑： 检测 %P8091%   隧道 %P8080%   新YOLO %P8098%   老模型 %P8099%
-echo   （全是「·」就干净了）
+echo   现在还在跑： 网页隧道 %P8080%   检测隧道 %P5568%
+echo   （都是「·」就干净了）
 echo  ============================================================
 echo.
 pause & goto menu
 
 rem ============================================================
-rem  6. 流程演练
+rem  6. 旧红点演练（旧仓库）
 rem ============================================================
 :rehearse
 echo.
-echo  流程演练：在飞机上用仿真跑一遍（不接真实飞机，约 45 秒）
+echo  旧红点流程演练：旧 stage14 sim/run_sim.py（不接真实飞机）
 echo.
-echo    1 = dock_reddot（停靠：识别 → 靠近 → 停住）
-echo    2 = dash_reddot（冲刺：识别 → 摆位 → 冲过去）
-echo    3 = 桌面演练（不连飞机，拿录像帧试 I / 数字，Esc 退出；U 环视要真飞）
+echo    1 = dock_reddot   2 = dash_reddot   3 = 桌面演练（旧 fly_console，仅旧红点）
 echo.
 set "S="
-set /p S=  选 1 / 2 / 3（直接回车 = 1）: 
+set /p S=  选 1 / 2 / 3（直接回车 = 1）:
 if not defined S set "S=1"
 if "%S%"=="3" goto rehearse_off
 if "%S%"=="2" (set SC=dash_reddot) else (set SC=dock_reddot)
-echo.
-echo  场景 %SC%：下面会一直滚日志，跑完自己停，别按 Ctrl+C。
 echo.
 %SSH% "cd ~/program/UAV/src/uav_test/scripts/detect_track/UAV_vision && timeout 200 python3 -u sim/run_sim.py %SC% --set GATE_DOCK_HOLD_S=3.0 --set GATE_REFINE_WAIT_S=0.5 2>&1"
 echo.
 pause & goto menu
 
 :rehearse_off
-echo.
-echo  桌面演练：按 I 出候选、按数字选、N 换帧、Esc 退出（U 环视只在真飞）
-echo.
 "%PY%" scripts\fly_console.py
 echo.
 pause & goto menu
@@ -310,7 +292,7 @@ rem  7. 看监控网页
 rem ============================================================
 :web
 echo.
-echo  重开监控网页（会先关掉旧隧道，再开新的）
+echo  重开监控网页（隧道 8080 + 5568）
 echo.
 call :openweb
 echo.
@@ -321,38 +303,27 @@ rem  8. 看状态
 rem ============================================================
 :status
 echo.
-echo  ========== 飞机桥日志（看 上行 / 回包 Hz）==========
-%SSH% "tail -4 /tmp/vision_gcs.log 2>/dev/null || tail -4 /tmp/vision.log 2>/dev/null"
+echo  ========== 飞机端 tmux / 版本 ==========
+%SSH% "echo 版本:; cd ~/UAV_window 2>/dev/null && git rev-parse --short HEAD 2>/dev/null; echo tmux:; tmux ls 2>/dev/null || echo    没有; echo 状态:; source /opt/ros/noetic/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; timeout 4 rostopic echo -n1 /mavros/state 2>/dev/null | grep -E 'connected|armed|mode'"
 echo.
-echo  ========== 笔记本检测（最近 3 条统计）==========
-if exist "%TEMP%\gcs_gate.log" (
-  powershell -NoProfile -Command "Get-Content -Path '%TEMP%\gcs_gate.log' -Encoding Default -Tail 12 | Where-Object { $_ -match 'fps=|found=' } | Select-Object -Last 3"
-) else (
-  echo    没有日志（笔记本检测没起？回到菜单按 2）
-)
-echo.
-echo  ========== 飞机上的 tmux 会话 ==========
-%SSH% "tmux ls 2>/dev/null || echo    没有"
+echo  ========== 笔记本端口/进程 ==========
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8080 " 
+netstat -an | findstr /C:"LISTENING" | findstr /C:":5568 "
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' } | ForEach-Object { 'GCS PID ' + $_.ProcessId + '  ' + $_.CommandLine }" 2>nul
 echo.
 echo  怎么看：
-echo    回包 Hz 是 0.0      -^> 飞机没收到回包，查 gcs_ip.txt 和笔记本 IP
-echo    fps 低于 5          -^> 笔记本卡了，关掉浏览器别的标签页试试
-echo    没有 found= 这行     -^> 检测还没跑起来，重按 2
+echo    隧道 8080/5568 都应显示 LISTENING
+echo    门窗 GCS 进程应显示 gcs_gate.py --target window ...
+echo    飞机端应有 tmux 会话 uav（main/mavros/bridge/web/tfmini_plus）
 echo.
 pause & goto menu
 
 rem ============================================================
-rem  9. 编号建议（旧版 VLM）
+rem  9. 编号建议（旧版 VLM，仅旧红点）
 rem ============================================================
 :vlm
 echo.
-echo  ============================================================
-echo   编号建议（旧版 VLM：在候选里挑一个，只打印不发指令）
-echo  ============================================================
-echo    一次性设置：网页「识别画面」右边的 [地址] 填
-echo        http://127.0.0.1:8092/snapshot.jpg
-echo    之后画面底部会出现绿字 VLM SUGGEST: #N
-echo    你看着按数字 + T 即可；它说错了不采纳就行。
+echo  编号建议（旧版 VLM：仅旧红点 GCS；新窗户流程不用）
 echo.
 if not exist "%~dp0scripts\vlm_bridge.py" (echo    x 找不到 scripts\vlm_bridge.py & pause & goto menu)
 start "VLM 编号建议" /min "%~dp0start_vlm.bat"
@@ -361,22 +332,11 @@ echo.
 pause & goto menu
 
 rem ============================================================
-rem  A. 方向顾问（新版 VLM）
+rem  A. 方向顾问（旧版 VLM，仅旧红点）
 rem ============================================================
 :adv
 echo.
-echo  ============================================================
-echo   方向顾问（新版 VLM：远距给"往哪边飞"的方向）
-echo  ============================================================
-echo    它在 CV 一个候选都看不见时，告诉你目标大概在
-echo      上/中/下 + 左/中/右，以及建议先前进几米。
-echo    CV 一旦自己看见了，它会自动闭嘴。
-echo.
-echo    一次性设置：网页「识别画面」右边的 [地址] 填
-echo        http://127.0.0.1:%ADV_PORT%/snapshot.jpg
-echo    想看调试信息：浏览器打开 http://127.0.0.1:%ADV_PORT%/advice.json
-echo.
-echo    ★ 它已经包含"挑候选"，所以不要再同时按 9，两个会抢显存。
+echo  方向顾问（旧版 VLM：仅旧红点 GCS；新窗户流程不用）
 echo.
 if not exist "%~dp0scripts\vlm_advisor.py" (echo    x 找不到 scripts\vlm_advisor.py & pause & goto menu)
 start "VLM 方向顾问" /min "%~dp0start_advisor.bat" %ADV_PORT%
@@ -385,35 +345,47 @@ echo.
 pause & goto menu
 
 rem ============================================================
+rem  B. 老模型服务（旧红点回退）
+rem ============================================================
+:winseg
+echo.
+echo  老模型服务（SegFormer + GroundingDINO，127.0.0.1:8099）
+echo  仅旧红点 --legacy 回退用；新窗户流程不用。
+echo.
+call "%~dp0start_winseg.bat"
+pause & goto menu
+
+rem ============================================================
 rem  子过程
 rem ============================================================
-:openweb
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
-start "" /min ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes -N -L 8080:127.0.0.1:8080 %DRONE%
-timeout /t 3 /nobreak >nul
+:tunnel
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' -or $_.CommandLine -like '*-L 5568*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+start "" /min ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes -N -L 8080:127.0.0.1:8080 -L 5568:127.0.0.1:5568 %DRONE%
+timeout /t 2 /nobreak >nul
+exit /b 0
+
+:openweb_no_tunnel
 start "" http://127.0.0.1:8080
-echo    隧道已开（那个最小化 ssh 窗口别关），浏览器已打开 127.0.0.1:8080
+echo    浏览器已打开 127.0.0.1:8080
+exit /b 0
+
+:openweb
+call :tunnel
+start "" http://127.0.0.1:8080
+echo    隧道已开（8080 + 5568，那个最小化 ssh 窗口别关），浏览器已打开 127.0.0.1:8080
 exit /b 0
 
 :probe
-set "P8091=·"
 set "P8080=·"
-set "P8092=·"
-set "P8093=·"
-set "P8098=·"
-set "P8099=·"
-netstat -an | findstr /C:"LISTENING" | findstr /C:":8091 " >nul 2>&1 && set "P8091=在"
+set "P5568=·"
 netstat -an | findstr /C:"LISTENING" | findstr /C:":8080 " >nul 2>&1 && set "P8080=在"
-netstat -an | findstr /C:"LISTENING" | findstr /C:":8092 " >nul 2>&1 && set "P8092=在"
-netstat -an | findstr /C:"LISTENING" | findstr /C:":8093 " >nul 2>&1 && set "P8093=在"
-netstat -an | findstr /C:"LISTENING" | findstr /C:":8098 " >nul 2>&1 && set "P8098=在"
-netstat -an | findstr /C:"LISTENING" | findstr /C:":8099 " >nul 2>&1 && set "P8099=在"
+netstat -an | findstr /C:"LISTENING" | findstr /C:":5568 " >nul 2>&1 && set "P5568=在"
 exit /b 0
 
 :bye
 call :probe
 echo.
-if "%P8091%%P8080%%P8092%%P8093%%P8098%%P8099%"=="······" (
+if "%P8080%%P5568%"=="··" (
   echo   已经全部停了，可以关窗口。
 ) else (
   echo   注意：还有东西在跑（上面标「在」的项），建议先按 5 收尾再关。

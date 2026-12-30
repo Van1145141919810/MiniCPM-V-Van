@@ -1,0 +1,30 @@
+@echo off
+chcp 936 <nul >nul 2>&1
+cd /d "%~dp0..\_ref\UAV_window" || (echo 找不到 _ref\UAV_window & pause & exit /b 1)
+
+set "KIT=%~dp0..\window_plugin_e51"
+set "PY=C:\miniforge3\envs\dinov2\python.exe"
+
+if not exist "%PY%" (echo 找不到 GCS Python: "%PY%" & pause & exit /b 1)
+if not exist "gcs_gate.py" (echo 找不到 gcs_gate.py & pause & exit /b 1)
+if not exist "%KIT%\inspection.py" (echo 找不到 %KIT%\inspection.py & pause & exit /b 1)
+if not exist "%KIT%\yolo26_dsE1280.pt" (echo 找不到 %KIT%\yolo26_dsE1280.pt & pause & exit /b 1)
+
+rem 新宿主默认 corner_refit=selected 并对插件子进程设 GLASS_LSD_REFIT=0；
+rem 这里显式对齐，避免 e51caf38 默认全图扩框在搜索阶段选成邻格。
+set "GLASS_ENGINE=torch"
+set "GLASS_OVERLAP=1"
+set "GLASS_WEIGHT=%KIT%\yolo26_dsE1280.pt"
+set "GLASS_LSD_REFIT=0"
+set "PYTHONPATH=%CD%"
+set "PYTHONIOENCODING=utf-8"
+
+echo 窗户 GCS：target=window mode=2（检测画面点选；A 终端在 SSH 前台）
+echo 插件：%KIT%\inspection.py
+echo 仓库：%CD%  隧道：localhost:5568 / 8080
+"%PY%" -u gcs_gate.py --target window --mode 2 --window-stage "%KIT%\inspection.py"
+if errorlevel 1 (
+  echo.
+  echo GCS 退出，错误码 %errorlevel%。检查上面报错、隧道 8080/5568 和飞机 tmux uav。
+  pause
+)
