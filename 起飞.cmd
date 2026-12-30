@@ -92,7 +92,7 @@ echo    OK  ping 通（本机 %GCSIP% --^> 飞机 192.168.2.20）
 if errorlevel 1 goto nossh
 echo.
 echo  ========== 2. 飞机端 UAV_window ==========
-%SSH% "if [ -d ~/UAV_window ]; then cd ~/UAV_window && echo    OK ~/UAV_window && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_window（需与笔记本同为 007217dc）; fi"
+%SSH% "if [ -d ~/UAV_micovio ]; then cd ~/UAV_micovio && echo    OK ~/UAV_micovio && git rev-parse --short HEAD 2>/dev/null && git log -1 --oneline 2>/dev/null && ls window_live.py stage14_mission.py scripts/start_all.sh 2>&1; else echo    x 找不到 ~/UAV_micovio（需与笔记本同为 007217dc）; fi"
 echo    期望版本：007217dc（feat/window-localization，含 MicoVIO + 窗户入口）
 echo    注意：新流程用 MicoVIO 做 XYZ；准备时 start_all 会自动停止原生 VINS 和旧控制节点，不再检查 VINS / free_setpoints。
 echo.
@@ -143,9 +143,9 @@ echo  ============================================================
 echo.
 echo  [1/4] 飞机端拉起 UAV_window（窗户 + micovio）
 echo        会停止原生 VINS 和竞争的原厂规划控制节点；不改飞控参数。
-%SSH% "cd ~/UAV_window && bash scripts/start_all.sh --gcs %GCSIP% --target window --localization micovio -y"
+%SSH% "cd ~/UAV_micovio && bash scripts/start_all.sh --gcs %GCSIP% --target window --localization micovio -y"
 if errorlevel 1 (
-  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_window 版本 007217dc、UART2=921600）
+  echo    x 机载 start_all.sh 失败：看上面的报错（先确认 ~/UAV_micovio 版本 007217dc、UART2=921600）
   pause & goto menu
 )
 echo.
@@ -197,7 +197,7 @@ pushd "%WINL%"
 popd
 echo.
 echo  ========== 机载静态检查 ==========
-%SSH% "cd ~/UAV_window && python3 window_live.py air --dry-run && python3 stage14_mission.py --sites-dir config --site window_4m --window-live check --micovio --dry-run"
+%SSH% "cd ~/UAV_micovio && python3 window_live.py air --dry-run && python3 stage14_mission.py --sites-dir config --site window_4m --window-live check --micovio --dry-run"
 echo.
 echo  说明：这里只验证插件预热/推理和机载参数；UART2 与融合实物检查在准备/起飞预检里做。
 pause & goto menu
@@ -313,7 +313,7 @@ rem ============================================================
 :status
 echo.
 echo  ========== 飞机端 tmux / 版本 ==========
-%SSH% "echo 版本:; cd ~/UAV_window 2>/dev/null && git rev-parse --short HEAD 2>/dev/null; echo tmux:; tmux ls 2>/dev/null || echo    没有; echo 状态:; source /opt/ros/noetic/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; timeout 4 rostopic echo -n1 /mavros/state 2>/dev/null | grep -E 'connected|armed|mode'"
+%SSH% "echo 版本:; cd ~/UAV_micovio 2>/dev/null && git rev-parse --short HEAD 2>/dev/null; echo tmux:; tmux ls 2>/dev/null || echo    没有; echo 状态:; source /opt/ros/noetic/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; timeout 4 rostopic echo -n1 /mavros/state 2>/dev/null | grep -E 'connected|armed|mode'"
 echo.
 echo  ========== 笔记本端口/进程 ==========
 netstat -an | findstr /C:"LISTENING" | findstr /C:":8080 " 
