@@ -218,7 +218,7 @@ call :openweb_no_tunnel
 echo.
 echo  ============================================================
 echo   已起。怎么看：
-echo     - 独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框：按 I 出候选（top20）；选号后 O 显示实时跟踪框（绿/橙/红）；T 后清空
+echo     - 独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框：按 I 出候选（top20）；选号后其它候选消失，只留绿色跟踪框；按 O 才持续更新（纯查看不发 W；绿/橙/红）；T 后清空
 echo     - 笔记本新起的 B 窗口「Window inspection - LIVE」= 文豪近端框/编号和虚线；SELECT 时鼠标点目标窗格
 echo     - 网页 8080「识别画面」仍显示同一旧远距层（备份；可改 ≤10 张/秒）；H 可选把文豪画面叠到网页（默认关）
 echo     - 纯查看不解锁、不发设定点；O 只跟踪显示（无看门狗、最长 60s），到单窗宽 235px≈10m 停；重复按 O 不打断
@@ -334,6 +334,7 @@ echo    1 = 普通 A 终端：进入后自己输入 ~/fly.sh；check 拆桨联调用它。
 echo    2 = 远距 I/U/O 控制台：旧 fly_console.py --live --allow-move，跑新 ~/fly.sh；
 echo        独立窗口「OLD FAR」显示旧远距框/实时跟踪（光流兜底、ROI 检测、top20）；
 echo        I 单帧检测(top20) / 选号(1-9,0,#Shift) / B 合并 / U 环视 / O 到 10m(235px) / T 交接。
+echo        选号后其它候选消失，只留绿色跟踪框；按 O 才每帧持续更新（真飞注入 W；不按 O 框不动）。
 echo        O 只在飞机回显「[窗户] 手动」后注入 W（ROI 检测+定时全图+光流）；看门狗在真飞仍开启。
 echo        它仍从 8091 取左目图做检测、用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
 echo    3 = 同 2，但 O 带自动对准（--auto-center）：偏离中心时先 Q/E 转向 + R/F 升降纠偏，对好再 W；

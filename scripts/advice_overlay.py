@@ -248,9 +248,13 @@ def draw_advice(bgr, path=None, max_age=MAX_AGE_S):
         src = a.get("source") or "-"
         ms = a.get("ms") or {}
         if a.get("mode") == "yolo":
+            _nc = len(a.get("cands") or [])
+            _tail = ("(%d 候选)" % _nc) if _nc else (
+                "(已锁定·仅跟踪)" if a.get("selected") else "(0 候选)")
             sub = "合并=%s  单窗宽=%s px  估距=%s m  %s ms  (%d 候选)" % (
                 "开" if a.get("merge") else "关", a.get("win_px", "-"),
-                a.get("dist_m", "-"), ms.get("total", "-"), len(a.get("cands") or []))
+                a.get("dist_m", "-"), ms.get("total", "-"), _nc)
+            sub = sub.rsplit("(", 1)[0] + _tail
         else:
             sub = "src %s   %s ms   (dot %s / seg %s / gdino %s)" % (
                 src, ms.get("total", "-"), ms.get("dot", "-"), ms.get("seg", "-"), ms.get("gdino", "-"))
@@ -361,6 +365,10 @@ def write_advice_yolo(cands, selected_no, merge, win_px, dist_m, W, H, ms=None,
         b = track_box
         d["track_box"] = [nx(b[0]), ny(b[1]), nx(b[2]), ny(b[3])]
         d["track_state"] = track_state
+        # 2026-12-30：锁定后只发 track_box（不再带其它候选）→ selected 也需要它才能画出跟踪框
+        if selected_no is not None and d.get("selected") is None:
+            d["selected"] = {"no": selected_no,
+                             "box": [nx(b[0]), ny(b[1]), nx(b[2]), ny(b[3])]}
     if win_px:
         d["win_px"] = round(float(win_px), 1)
     if dist_m:

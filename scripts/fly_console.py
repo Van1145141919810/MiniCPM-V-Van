@@ -583,14 +583,17 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         if not live:
             return
         cl, tr = st["cands"], st["tracker"]
-        if cl is None:
+        if cl is None and not (tr is not None and st.get("sel") is not None):
             return
         cands = []
-        for c in cl.cands:
-            cands.append({"no": c.no, "box": c.box, "score": c.score,
-                          "kind": "group" if c.members else "win", "n": len(c.members)})
+        # 2026-12-30：锁定后（st["sel"] 有值）不再画其它候选，只发实时 track_box；
+        # 未锁定时才发全部候选（top20）。这样选中后画面上只剩选中的跟踪框。
+        if st.get("sel") is None and cl is not None:
+            for c in cl.cands:
+                cands.append({"no": c.no, "box": c.box, "score": c.score,
+                              "kind": "group" if c.members else "win", "n": len(c.members)})
         wpx = tr.window_width_px() if tr is not None else (
-            cl.cands[0].window_width_px() if cl.cands else None)
+            cl.cands[0].window_width_px() if (cl is not None and cl.cands) else None)
         w, h = 1920, 1080
         if st["frame"] is not None:
             h, w = st["frame"].shape[:2]
@@ -603,7 +606,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         try:
             write_advice_yolo(cands, st["sel"], merge, wpx,
                               (F_PX * WIN_M / wpx) if wpx else None,
-                              w, h, ms=ms or {"total": cl.ms}, text=text,
+                              w, h, ms=ms or {"total": (cl.ms if cl is not None else 0)}, text=text,
                               track_box=tbox, track_state=track_state)
         except Exception as e:
             print("[advice] 写失败（忽略）: %s" % e, flush=True)
@@ -791,8 +794,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 tr = st["tracker"]
                 print("\n▌ 锁定 #%d  score %.2f  单窗宽 %.0f px  估距 %.1f m"
                       % (no, c.score, tr.window_width_px(), tr.dist_m()), flush=True)
-                print("▌   → 现在按 O（自动接近到 %.1f m 观察位）或 WASD 自己靠近；到观察位按 T 交接"
+                print("▌   → 已隐藏其它框，只留绿色跟踪框；按 O 才会每帧持续更新（纯查看不发 W；真飞到 %.1f m 停）"
                       % stop_m, flush=True)
+                print("▌     不按 O 时框停在锁定位置；按 WASD 自己靠近也请按 O 启动连续跟踪；到观察位按 T 交接",
+                      flush=True)
                 push_advice(text="锁定 #%d" % no)
                 continue
             if cl is not None:
