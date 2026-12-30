@@ -146,6 +146,38 @@ TELEOP_YAW_RATE = 0.3      # rad/s = 17.2 °/s
 DEADMAN = 0.3              # s，松键后速度归零
 HZ = 20                    # 注入频率
 
+
+def _auto_center_step(ex, ey, w, h, wpx, mode):
+    """O 的自动对准决策（仅 --auto-center 且真飞注入时用）。
+
+    远端手动段每批只认最后一个移动键（W/A/S/D/R/F/Q/E 不能同时按），所以采用
+    “分时”：对准时只发 Q/E（水平转向）或 R/F（升降），对好后再发 W 前进；
+    前进中偏离超过触发阈值 → 回到对准（暂停 W）。
+    返回 (key, 持续秒数, 新 mode)。target 在右(ex>0) → E；在左 → Q；
+    target 在上(ey<0) → R(升)；在下 → F(降)。
+    """
+    dx, dy = 0.06 * w, 0.06 * h        # 中心死区
+    tx, ty = 0.12 * w, 0.12 * h        # 前进中触发重新对准的阈值
+    if mode == "approach":
+        if abs(ex) > tx or abs(ey) > ty:
+            mode = "center"
+    else:
+        if abs(ex) <= dx and abs(ey) <= dy:
+            mode = "approach"
+    if mode == "center":
+        if abs(ex) > dx:
+            key = "e" if ex > 0 else "q"
+            rate = F_PX * TELEOP_YAW_RATE            # px/s（1920 宽）
+            dur = max(0.05, min(0.12, abs(ex) / max(1.0, rate) * 0.5))
+            return key, dur, mode
+        if abs(ey) > dy:
+            key = "r" if ey < 0 else "f"
+            rate = max(8.0, TELEOP_Z_SPEED * max(1.0, wpx) / max(0.1, WIN_M))  # px/s
+            dur = max(0.10, min(0.30, abs(ey) / rate * 0.5))
+            return key, dur, mode
+        mode = "approach"
+    return "w", 0.0, mode
+
 # 一步的动作量限幅
 MAX_FWD_M = 4.0
 FWD_STEP_M = 4.0            # 旧 --legacy 控制台的“前进 4 m”（默认 YOLO 路径的 U 已改为环视，不用它）
@@ -871,12 +903,44 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             pushed = 0
             w_hist = []                      # (t, wpx) 用于"没在接近"看门狗
             stop_evt = threading.Event()
+            auto_center = bool(getattr(a, "auto_center", False))
+            steer = {"mode": "center" if auto_center else "approach"}
+            st["steer_mode"] = steer["mode"]
 
             def _inject_w():
                 # ★必须 ~20 Hz 连续发：远端有 0.3 s 死区，一秒才发两次会"走一下停一下"
                 while not stop_evt.is_set():
                     if moving:
-                        flight.send("w")
+                        if not auto_center:
+                            flight.send("w")
+                        else:
+                            # 分时自动对准：Q/E 水平转向、R/F 升降；对好再 W；不能同批发两个移动键
+                            try:
+                                h, w = st["frame"].shape[:2]
+                            except Exception:
+                                w, h = 1920, 1080
+                            try:
+                                b = tr.box
+                                ex = (float(b[0]) + float(b[2])) / 2.0 - w / 2.0
+                                ey = (float(b[1]) + float(b[3])) / 2.0 - h / 2.0
+                                wpx_ = tr.window_width_px()
+                            except Exception:
+                                ex = ey = 0.0
+                                wpx_ = 100.0
+                            key, dur, mode = _auto_center_step(ex, ey, w, h, wpx_, steer["mode"])
+                            if mode != steer["mode"]:
+                                print("\n▌   [对准] %s" % ("→ 前进" if mode == "approach" else "→ 纠偏"),
+                                      flush=True)
+                            steer["mode"] = mode
+                            st["steer_mode"] = mode
+                            if key == "w":
+                                flight.send("w")
+                            else:
+                                t_end = time.time() + dur
+                                while not stop_evt.is_set() and time.time() < t_end:
+                                    flight.send(key)
+                                    time.sleep(1.0 / HZ)
+                                continue
                     time.sleep(1.0 / HZ)
 
             th = None
@@ -1004,14 +1068,19 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         break
                     # 看门狗（只在真机模式）：3 秒内框宽没涨 → 说明没在接近，停
                     now = time.time()
-                    w_hist.append((now, wpx))
-                    w_hist = [x for x in w_hist if now - x[0] <= 3.0]
-                    if live and watchdog and len(w_hist) >= 8 and w_hist[0][1] > 0:
-                        grow = (wpx - w_hist[0][1]) / w_hist[0][1]
-                        if grow < 0.03:
-                            reason = "3 秒内框宽没变大（%.1f%%）→ 可能没在接近，先停" % (grow * 100)
-                            break
-                    push_advice(ms={"total": round(r["ms"], 1)}, text="接近中 %.0f px" % wpx,
+                    centering = bool(auto_center and moving and st.get("steer_mode") == "center")
+                    if centering:
+                        w_hist = []        # 对准阶段暂停前进，不能用“框宽没涨”看门狗
+                    else:
+                        w_hist.append((now, wpx))
+                        w_hist = [x for x in w_hist if now - x[0] <= 3.0]
+                        if live and watchdog and len(w_hist) >= 8 and w_hist[0][1] > 0:
+                            grow = (wpx - w_hist[0][1]) / w_hist[0][1]
+                            if grow < 0.03:
+                                reason = "3 秒内框宽没变大（%.1f%%）→ 可能没在接近，先停" % (grow * 100)
+                                break
+                    push_advice(ms={"total": round(r["ms"], 1)},
+                                text=("对准中" if centering else "接近中") + " %.0f px" % wpx,
                                 track_state=("live" if ok else "coast"))
                     if pushed % 10 == 0:
                         print("▌   %s  单窗宽 %5.0f px  估距 %5.1f m"
@@ -1117,6 +1186,9 @@ def main():
                     help="交接观察位(米)：到这么近就自动停并提示按 T（默认 5.5 ≈ 手动交接区间 4.5–6.5 m 的中点；按文豪给的区间调）")
     ap.add_argument("--blind-push", type=float, default=2.0,
                     help="跟丢时按最后估距盲走的上限(米)；0=关闭。默认 2.0")
+    ap.add_argument("--auto-center", action="store_true",
+                    help="O 自动接近时先对准：用 Q/E 转向、R/F 升降把目标拉回画面中心再 W；"
+                         "默认关（关=只发 W）。仅真飞 --allow-move 手动段生效")
     ap.add_argument("--no-watchdog", dest="watchdog", action="store_false",
                     help="关掉「3 秒框宽没变大就停」的看门狗（默认开）")
     ap.add_argument("--max-approach-s", type=float, default=30.0,

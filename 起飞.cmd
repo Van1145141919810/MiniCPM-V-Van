@@ -265,16 +265,20 @@ echo    1 = 普通 A 终端：进入后自己输入 ~/fly.sh；check 拆桨联调用它。
 echo    2 = 远距 I/U/O 控制台：旧 fly_console.py --live --allow-move，跑新 ~/fly.sh；
 echo        I 单帧检测 / 数字选 / B 合并 / U 环视 / O 自动接近到 5.5m / T 交接给窗户流程。
 echo        它只读 8091 左目快照（由新 GCS 提供），仍用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
+echo    3 = 同 2，但 O 带自动对准（--auto-center）：偏离中心时先 Q/E 转向 + R/F 升降纠偏，对好再 W；
+echo        分时注入（远端每批只认一个移动键），未实飞验证，首次建议用 2 手动对准。
 echo        L/X 随时生效：O/U 注入时任何按键先停注入再转发；不要拔 SSH 或关控制台。
 echo    A 终端端口转发已在菜单 2 的后台隧道里；实飞不要在 tmux/后台/重定向里跑。
 echo  ============================================================
 echo    1 = 普通 A 终端（check/近端；进入后自己输入 ~/fly.sh）
-echo    2 = 远距 I/U/O 控制台（真飞；自动执行 ~/fly.sh；需在控制台输入大写 FLY）
+echo    2 = 远距 I/U/O 控制台（真飞；只发 W，方向靠手动对准；需在控制台输入大写 FLY）
+echo    3 = 远距 I/U/O 控制台 + O 自动对准（Q/E 转向、R/F 升降纠偏；未实飞验证）
 echo  ============================================================
 set "DM="
-set /p DM=  选 1 / 2（直接回车 = 1）:
+set /p DM=  选 1 / 2 / 3（直接回车 = 1）:
 if not defined DM set "DM=1"
 if "%DM%"=="2" goto fly_move
+if "%DM%"=="3" goto fly_move_center
 start "起飞 A 终端 - 输入 ~/fly.sh" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyChecking=no -o ConnectTimeout=8 %DRONE%
 echo.
 echo    新窗口已弹出（A 终端）。这个菜单窗口留着别关，飞完按 5 收尾。
@@ -286,6 +290,15 @@ start "起飞 - 远距 I/U/O（新 host）" cmd /k "%PY%" scripts\fly_console.py --live
 echo.
 echo    远距 I/U/O 控制台已弹出（内部跑新 ~/fly.sh）；按提示输入大写 FLY。
 echo    I/U/O 到 5.5m 后按 T 交接给新窗户流程；K+回车/M/J/L/X 都透传。
+echo.
+pause & goto menu
+
+:fly_move_center
+start "起飞 - 远距 I/U/O（自动对准）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move --auto-center
+echo.
+echo    远距 I/U/O 控制台（--auto-center）已弹出；按提示输入大写 FLY。
+echo    O：偏离中心 >12%% 画面时暂停 W，先 Q/E 转向或 R/F 升降把窗拉回中心再 W。
+echo    仅自动转向+升降（不做 A/D 平移）；任何键仍先停注入再透传。
 echo.
 pause & goto menu
 
