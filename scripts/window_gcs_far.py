@@ -22,6 +22,22 @@ import numpy as np
 
 # 仓库根目录（由 bat 的 cwd 设置；也允许显式 --repo）
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def _draw_far(img):
+    """旧 fly_console 写的 advice.json → 旧远距候选框；没有候选/已交接时不画。
+    这样 T 交接后旧框自动消失，B 窗口和新 host 状态接管。"""
+    try:
+        from advice_overlay import load_advice, draw_advice
+        a = load_advice()
+        if not a:
+            return img
+        if not (a.get("cands") or a.get("selected") or a.get("box") or a.get("dot")):
+            return img
+        return draw_advice(img)
+    except Exception:
+        return img
 
 
 class _Snapshot:
@@ -91,8 +107,9 @@ def main():
     orig_call = wl.Display.__call__
 
     def call(self, left, state):
-        SNAP.update(left)       # 新 GCS 每帧左图 → 旧 fly_console 的 8091 预览
-        return orig_call(self, left, state)
+        shown = _draw_far(left)  # T 之前叠加旧远距候选框；T 后 advice 空 → 自动清掉
+        SNAP.update(shown)       # 新 GCS 每帧左图 → 旧 fly_console 的 8091 预览
+        return orig_call(self, shown, state)
 
     wl.Display.__call__ = call
     httpd = _start_snapshot_server(args.port)
