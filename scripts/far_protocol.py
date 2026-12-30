@@ -240,7 +240,7 @@ class FarSender(object):
         """一次门控/发送检查；线程内每 5 ms 调一次，测试可直接调用。"""
         now = self._clock() if now is None else float(now)
         with self._lock:
-            if not self._active or self._revoked:
+            if self._stop_evt.is_set() or not self._active or self._revoked:
                 return None
             far_ready, echo, alive = self._gate(now)
             if not alive:
