@@ -152,6 +152,7 @@ SSH_KEY = str(Path.home() / ".ssh" / "dsh_drone")
 DRONE = "visbot@192.168.2.20"
 SNAP_RAW = "http://127.0.0.1:8091/raw.jpg?q=95"
 OBS_TIMEOUT_S = 1.2
+FULL_REANCHOR_S = 0.8
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")   # #36 起飞机终端会用 ANSI 擦行/上移/清屏
 
 # ── 按键注入参数（跟文豪的手动段对齐；改这里）──────────────────────
@@ -958,16 +959,34 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 print("\n▌ 宿主已进入窗户流程 → 现在才清空远距选择；"
                       "B 窗口 SELECT 点单格，READY 后 K + 回车确认", flush=True)
             elif now - float(st.get("t_sent_t", now)) > 4.0:
+                # 不再立刻判失败：宿主接受行可能比预期晚到（网络/显示刷新）。
+                # 保留选择并继续观察 8 s，仍不自动重发、不恢复前进。
+                st["t_phase"] = "handoff_late"
+                print("\n▌ T：4 s 内没看到宿主接受回显 → 先保留远距选择，继续观察 8 s "
+                      "迟到接受；不会自动重发 t、不会恢复前进", flush=True)
+        elif phase == "handoff_late":
+            if flight.window_flow_t >= float(st.get("t_sent_t", now)) - 0.05:
+                _clear_far_selection("已交接（迟到接受后清空）")
+                print("\n▌ 宿主迟到接受 T → 现在才清空远距选择；"
+                      "B 窗口 SELECT 点单格，READY 后 K + 回车确认", flush=True)
+            elif now - float(st.get("t_sent_t", now)) > 12.0:
                 st["t_phase"] = None
                 st["handoff_pending"] = False
-                print("\n▌ T：4 s 内没看到『[窗户] PATROL/SELECT/…』阶段回显 → "
-                      "保留远距选择；不会自动恢复前进，可停稳后重试 T", flush=True)
+                print("\n▌ T：12 s 内仍未看到宿主接受回显 → 保留远距选择；"
+                      "不会自动恢复前进，可停稳后重试 T", flush=True)
 
     while True:
         if st.get("quit"):                 # U 注入中 / O 自动接近中按 Esc 置的退出标记（以前设了没人看）
             print("\n▌ 退出控制台（飞机保持当前状态）", flush=True)
             break
         _service_t()
+        if (st.get("handoff") and not st.get("handoff_pending")
+                and flight.window_manual_ok):
+            # 窗户保持结束/回退后宿主重新打印 [窗户] 手动：允许下一轮远距选择
+            st["handoff"] = False
+            st["far_stop_needed"] = False
+            print("\n▌ 飞机已回到窗户手动段 → 可重新 I/选号/O（上一轮远距选择仍为空闲）",
+                  flush=True)
         # 检测结果（I 键在后台线程里跑，检测期间按键照常响应；2026-12-17）
         if st.get("det_done") is not None:
             _r, _tag, _t0 = st["det_done"]
@@ -1266,10 +1285,18 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             flow = FlowTracker()
             flow_run = 0
             yolo_miss = 0
+            last_full_t = time.monotonic()
+            frame_dt_ema = None
+            prev_seq = None
+            prev_seq_t = None
             flow_cap = 8 if moving else 15   # 连续光流兜底帧上限，防长期漂移
             o_warned = [False]
             st["far_stop_needed"] = False
             st["far_space_t"] = 0.0
+            try:
+                start_seq = (st.get("frame_meta") or {}).get("seq")
+            except Exception:
+                start_seq = None
             round_wall = time.time()
             sender = None
             if moving:
@@ -1279,7 +1306,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             flight.alive())
 
                 sender = FarSender(send_fn=flight.send, gate_fn=_far_gate)
-                sender.begin_round(threaded=True)
+                sender.begin_round(threaded=True, min_seq=start_seq)
             o_ctl = {"active": True, "reason": None, "stop_sent": False,
              "round_wall": round_wall}
             revoke_cn = {
@@ -1306,11 +1333,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 kk = ch.lower() if isinstance(ch, str) else ch
                 if not o_ctl.get("active"):
                     # O 正在收尾的极短窗口里，紧急键仍必须送出去，不能被吞掉
-                    if kk in ("l", "x"):
+                    if kk == "\x1b":
+                        st["quit"] = True
+                    elif kk in ("l", "x"):
                         if moving:
                             flight.send(kk)
-                    elif kk == "\x1b":
-                        st["quit"] = True
+                    elif kk == "h":
+                        _toggle_newview()
+                    elif kk != "o":
+                        # 其余键交给主循环按原语义处理（不丢键、不乱序）
+                        st.setdefault("defer", []).append(ch)
                     return
 
                 if kk == "h":
@@ -1419,11 +1451,36 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         continue
                     st["frame"] = img
                     st["frame_meta"] = meta
+                    # 估计**源帧**间隔（只在新 seq 到达时更新）：仅低帧率时加 0.8 s
+                    # 全图重锚；10/30 fps 仍按每 10 帧，避免 10 fps 下过度重锚反而跳框。
+                    try:
+                        seq_now = meta.get("seq")
+                        recv_now = float(meta.get("recv"))
+                    except Exception:
+                        seq_now, recv_now = None, None
+                    if seq_now is not None and seq_now != prev_seq and recv_now is not None:
+                        if prev_seq is not None and prev_seq_t is not None:
+                            dt_src = recv_now - prev_seq_t
+                            if 0.005 < dt_src < 5.0:
+                                frame_dt_ema = (dt_src if frame_dt_ema is None
+                                                else 0.7 * frame_dt_ema + 0.3 * dt_src)
+                        prev_seq, prev_seq_t = seq_now, recv_now
+                    low_fps = frame_dt_ema is not None and frame_dt_ema >= 0.125
                     # 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标。
                     # 取图/推理都在这个线程里，接管键由 KeyPump 另一个线程读取；
                     # 发送线程按帧龄与接管状态自行停发，不会被这里的 0.8 s 推理卡住。
                     # 每 10 帧全图重锚；连续靠光流/coast 时提前全图重锚（低帧率时更稳）
-                    use_full = ((pushed % 10 == 0) or (flow_run >= 3) or (yolo_miss >= 3))
+                    # 低帧率（源帧间隔≥0.125 s，约≤8 fps）时每 0.8 s 额外全图重锚：
+                    # 5 fps 原来 10 帧要等 2 s，ROI 尺度累计偏小；离线 5 fps 回放
+                    # 实测 v3 从 241→353 px、v4 不丢帧率 89%→100%；6/7.5 fps 也都
+                    # 在到点前不丢并到达 276 px。10 fps 实测 0.8 s 重锚反而让 v3
+                    # 提前丢，所以只对低帧率启用（10/30 fps 仍按每 10 帧）。
+                    t_full = time.monotonic()
+                    use_full = ((pushed % 10 == 0)
+                                or (low_fps and t_full - last_full_t >= FULL_REANCHOR_S)
+                                or (flow_run >= 3) or (yolo_miss >= 3))
+                    if use_full:
+                        last_full_t = t_full
                     st["det_busy"] = True
                     try:
                         if use_full:
@@ -1587,7 +1644,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 pump.stop()
                 pump.join(0.2)
                 if sender is not None:
-                    if moving and not o_ctl.get("stop_sent"):
+                    if moving and not o_ctl.get("stop_sent") and not o_ctl.get("no_t"):
                         p_was = sender.p_sent
                         sender.request_stop(send_space=True, reason="o_end")
                         if p_was:
@@ -1632,7 +1689,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         # ---- T：停发/停稳确认 → 单发 t → 等宿主进入窗户流程后才清选择 ----
         if kl == "t":
             if st.get("handoff_pending"):
-                print("\n▌ T 正在等待停稳/宿主确认（未确认前保留远距选择）；请稍候", flush=True)
+                if st.get("t_phase") == "handoff_late":
+                    print("\n▌ T 已发出，正在观察迟到接受（未确认前保留远距选择、"
+                          "不自动重发）；若宿主进入流程会自动清选择", flush=True)
+                else:
+                    print("\n▌ T 正在等待停稳/宿主确认（未确认前保留远距选择）；请稍候", flush=True)
                 continue
             if live and moving and flight.window_mode and not flight.far_ready:
                 print("\n▌ 窗户模式当前不在手动段/[仅联调]（stage=%s）—— 不发 T；"

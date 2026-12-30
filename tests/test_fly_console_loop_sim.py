@@ -90,6 +90,23 @@ class SimFlightCheck(SimFlight):
         super().send(ch)
 
 
+class SimFlightLateAck(SimFlight):
+    """T 已被宿主接受，但接受回显在 4 s 后才到（验证迟到接受不清错状态）。"""
+
+    def send(self, ch):
+        if ch == "t":
+            now = time.time()
+            with self._plock:
+                self.sent.append(ch)
+                self.sent_t.append((now, ch))
+                self.sent_mono.append((time.monotonic(), ch))
+            threading.Timer(
+                4.6, lambda: self._scan("[gate] ★ T → 开始找窗，画面点选，SSH K 回车授权")
+            ).start()
+            return
+        super().send(ch)
+
+
 class LoopSimTest(unittest.TestCase):
     def test_i_select_o_p_directions_t_interrupt_then_t_after_stop(self):
         flight = SimFlight()
@@ -265,6 +282,54 @@ class LoopSimTest(unittest.TestCase):
         self.assertIn("保留远距选择", out)
         self.assertNotIn("宿主已进入窗户流程", out)
         self.assertNotIn("w", joined)
+
+    def test_late_t_ack_still_clears_selection_after_4s_wait(self):
+        flight = SimFlightLateAck()
+        flight._scan("[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | J=正常降落")
+        keys = TimedKeys([(0.0, "i"), (0.8, "1"), (1.1, "o"),
+                          (2.0, "t"), (2.7, "t"), (9.0, "\x1b")])
+        frame = np.zeros((540, 960, 3), np.uint8)
+        counter = {"n": 0}
+        lock = threading.Lock()
+
+        def fake_grab(live, offline_frames, idx):
+            with lock:
+                counter["n"] += 1
+                seq = counter["n"]
+            return (frame.copy(), "sim seq=%d" % seq,
+                    {"seq": seq, "capture": 1.0, "age": 0.0,
+                     "stage": "MANUAL", "recv": time.monotonic()})
+
+        args = types.SimpleNamespace(
+            yolo_conf=0.20, merge_gap=0.15, stop_m=8.5, blind_push=0.0,
+            watchdog=True, auto_center=False, max_approach_s=300.0,
+            no_merge=False)
+        buf = io.StringIO()
+        err = []
+
+        def runner():
+            try:
+                fc.run_yolo_loop(args, True, True, flight, keys, SimYolo())
+            except Exception as exc:
+                err.append(exc)
+
+        with unittest.mock.patch.object(fc, "grab_frame_meta", side_effect=fake_grab), \
+                contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=runner, daemon=True)
+            th.start()
+            th.join(timeout=16.0)
+            if th.is_alive():
+                with keys.lock:
+                    keys.q.appendleft((0.0, "\x1b"))
+                th.join(timeout=3.0)
+        self.assertFalse(err, err)
+        self.assertFalse(th.is_alive(), "simulation did not exit")
+        out = buf.getvalue()
+        joined = "".join(flight.sent)
+        self.assertEqual(joined.count("t"), 1, flight.sent)
+        self.assertIn("4 s 内没看到宿主接受回显", out)
+        self.assertIn("宿主迟到接受 T", out)
+        self.assertIn("现在才清空远距选择", out)
 
 
 if __name__ == "__main__":

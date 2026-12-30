@@ -105,6 +105,20 @@ class FarSenderTest(unittest.TestCase):
         s.tick(now=0.7)
         self.assertEqual(s.revoked_reason, "stale_observation")
         self.assertEqual(sent.count("p/"), 1)
+
+    def test_frames_already_seen_before_o_cannot_trigger_p(self):
+        sent = []
+        s = FarSender(sent.append, gate_fn=Gate(), hz=20.0,
+                      max_obs_age=0.45, echo_grace=1.2)
+        s.begin_round(threaded=False, min_seq=10)
+        self.assertFalse(s.observe(9, True, Box.mid(), 1000, now=0.0))
+        self.assertFalse(s.observe(10, True, Box.mid(), 1000, now=0.0))
+        s.tick(now=0.0)
+        self.assertEqual(sent, [])
+        self.assertTrue(s.observe(11, True, Box.mid(), 1000, now=0.05))
+        s.tick(now=0.05)
+        self.assertEqual(sent, ["p/"])
+        s.stop()
         s.tick(now=1.0)
         self.assertEqual(sent.count("p/"), 1)
 

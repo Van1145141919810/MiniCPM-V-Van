@@ -94,6 +94,7 @@ class FarSender(object):
         self._echo_seen = False
         self._p_time = None
         self._seq = None
+        self._min_seq = None
         self._obs_t = None
         self._source_age = 0.0
         self._box = None
@@ -144,8 +145,12 @@ class FarSender(object):
             }
 
     # ── 生命周期 ────────────────────────────────────────────────────
-    def begin_round(self, threaded=True):
-        """开始一轮 O。开始时不发送，等 observe() 收到新帧的有效目标再说。"""
+    def begin_round(self, threaded=True, min_seq=None):
+        """开始一轮 O。开始时不发送，等 observe() 收到**新帧**的有效目标再说。
+
+        min_seq 是操作员按 O 前已经看过的最后一帧 seq；<= min_seq 的旧帧
+        不能用来发 p（要求 O 后先用新帧确认目标）。
+        """
         with self._lock:
             self.round_id += 1
             self._active = True
@@ -155,6 +160,7 @@ class FarSender(object):
             self._echo_seen = False
             self._p_time = None
             self._seq = None
+            self._min_seq = None if min_seq is None else int(min_seq)
             self._obs_t = None
             self._source_age = 0.0
             self._box = None
@@ -192,6 +198,8 @@ class FarSender(object):
         now = self._clock() if now is None else float(now)
         with self._lock:
             if not self._active:
+                return False
+            if self._min_seq is not None and seq_i <= self._min_seq:
                 return False
             if self._seq is not None and seq_i <= self._seq:
                 return False
