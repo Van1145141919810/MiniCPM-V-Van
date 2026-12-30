@@ -48,8 +48,9 @@ class RawHttpIntegrationTest(unittest.TestCase):
         url = "http://127.0.0.1:%d/raw.jpg?q=95" % self.port
         with mock.patch.object(fc, "SNAP_RAW", url):
             img, tag, meta = fc.grab_frame_meta(True, [], 0)
-        self.assertEqual(img.shape, left.shape)
-        diff = float(np.mean(np.abs(img.astype(np.float32) - left.astype(np.float32))))
+        self.assertEqual(img.shape, (1080, 1920, 3))
+        ref = cv2.resize(left, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+        diff = float(np.mean(np.abs(img.astype(np.float32) - ref.astype(np.float32))))
         self.assertLess(diff, 4.0)                # 无叠框、无缩放的净图
         self.assertEqual(meta["seq"], 37)
         self.assertAlmostEqual(meta["capture"], 12345.678)

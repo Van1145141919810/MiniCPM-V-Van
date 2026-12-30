@@ -189,7 +189,8 @@ class RawFrameTest(unittest.TestCase):
 
         with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen) as m:
             img, tag, meta = fc.grab_frame_meta(True, [], 0)
-        self.assertEqual(img.shape, (540, 960, 3))
+        # 原始 /raw.jpg 是 960x540；控制台内部无叠框放大到 1920x1080，沿用 F_PX
+        self.assertEqual(img.shape, (1080, 1920, 3))
         self.assertEqual(meta["seq"], 42)
         self.assertAlmostEqual(meta["capture"], 1234.5)
         self.assertAlmostEqual(meta["age"], 0.123)

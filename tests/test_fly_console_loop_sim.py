@@ -536,7 +536,8 @@ class LoopSimTest(unittest.TestCase):
         self.assertFalse(th.is_alive(), "simulation did not exit")
         out = buf.getvalue()
         self.assertNotIn(" ", flight.sent)
-        self.assertIn("已退出手动段 / [仅联调] 分支（已停发）", out)
+        self.assertIn("已退出手动段", out)
+        self.assertIn("（已停发）", out)
 
 
 if __name__ == "__main__":

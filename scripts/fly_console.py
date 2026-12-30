@@ -705,6 +705,14 @@ def grab_frame_meta(live, offline_frames, idx):
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise RuntimeError("8091 /raw.jpg 解码失败")
+    # 8091 /raw.jpg 给的是 960×540 校正左目原图（YOLO/KLT 用）；旧控制台、
+    # advice 叠加、F_PX(1566≈1920 宽) 和 8.5m→276px 都是 1920 基准。
+    # 这里只在控制台内存里无叠框等比放大到 1920×1080，保持判据/显示坐标一致；
+    # 绝不能直接拿 960 原图套 276px（那会把 8.5m 目标变成约 4.25m 才停）。
+    if img.shape[1] >= 2 * img.shape[0]:       # 兼容旧并排双目：只取左目
+        img = np.ascontiguousarray(img[:, :img.shape[1] // 2])
+    if img.shape[1] != 1920 or img.shape[0] != 1080:
+        img = cv2.resize(img, (1920, 1080), interpolation=cv2.INTER_LINEAR)
     seq_s = hdrs.get("X-Frame-Seq")
     age_s = hdrs.get("X-Frame-Age")
     if seq_s is None or age_s is None:
