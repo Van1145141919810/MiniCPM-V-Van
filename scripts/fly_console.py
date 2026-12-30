@@ -58,6 +58,75 @@ from mcpv.yolo_finder import (YoloFinder, CandidateList, TargetTracker,
                               F_PX, WIN_M, DOT_D_M)  # noqa: E402
 from mcpv.tracker_adv import AdvTracker      # noqa: E402  KF + ByteTrack 两段关联
 
+# ══════════════════════════════════════════════════════════════════
+# 新窗户无窗口地面端（window_gcs_far.py）的控制文件
+#   H：切换"文豪新流程的框/编号"是否叠进网页 8080「识别画面」
+#   数字（交接后、stage=SELECT）：选近端窗格 = 模拟点击窗格中心，不再弹 B 窗口
+# ══════════════════════════════════════════════════════════════════
+def _newview_paths():
+    # 与 window_gcs_far.py 约定同一目录（仓库根 .window_state），避免各进程 TEMP 解析不同
+    d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".window_state")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return (os.path.join(d, "cpmv_newview.json"),
+            os.path.join(d, "cpmv_click.json"),
+            os.path.join(d, "cpmv_newstate.json"))
+
+
+def _toggle_newview():
+    """H：显示/隐藏网页画面里文豪新流程的近端框（与旧远距框允许重叠）。"""
+    view_p, _click_p, _state_p = _newview_paths()
+    on = False
+    try:
+        with open(view_p, "r", encoding="utf-8") as f:
+            on = bool(json.load(f).get("show"))
+    except Exception:
+        on = False
+    on = not on
+    try:
+        with open(view_p, "w", encoding="utf-8") as f:
+            json.dump({"show": on}, f)
+    except Exception as e:
+        print("\n▌ 切换近端窗户框失败：%s" % e, flush=True)
+        return
+    print("\n▌ 文豪近端窗户框（网页识别画面）→ %s%s"
+          % ("显示 ON" if on else "隐藏 OFF",
+             "（金色框/编号；再按 H 关）" if on else "（旧远距框不受影响，按 I 仍出）"), flush=True)
+
+
+def _try_pane_click(k):
+    """交接后数字键：若新 host 在 SELECT 且有近端窗格，写点击请求（窗格中心）。
+    返回 True=已当作选窗处理（不再透传给飞机）；False=照旧透传（如旧红点选点）。"""
+    view_p, click_p, state_p = _newview_paths()
+    try:
+        with open(state_p, "r", encoding="utf-8") as f:
+            s = json.load(f)
+    except Exception:
+        return False
+    try:
+        if time.time() - float(s.get("t", 0)) > 2.0 or not s.get("active"):
+            return False
+        stage = s.get("stage")
+        if stage != "SELECT":
+            return False
+        n = int(k)
+        cnt = int(s.get("panes", 0))
+        if cnt <= 0:
+            return False
+        if n < 1 or n > cnt:
+            print("\n▌ 近端窗格没有 #%d（当前 %d 个；看网页画面里的金色框编号）" % (n, cnt), flush=True)
+            return True
+        with open(click_p, "w", encoding="utf-8") as f:
+            json.dump({"pane": n, "t": time.time()}, f)
+        print("\n▌ 已选近端窗格 #%d（等价点击窗格中心）→ 等 READY 后按 K，再 1.5 秒内回车确认"
+              % n, flush=True)
+        return True
+    except Exception:
+        return False
+
+
 SSH_KEY = str(Path.home() / ".ssh" / "dsh_drone")
 DRONE = "visbot@192.168.2.20"
 SNAP_RAW = "http://127.0.0.1:8091/snapshot.jpg?src=raw&w=0&q=90"
@@ -555,6 +624,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         if k is None:
             time.sleep(0.01)
             continue
+        # 2026-12-30：H = 显示/隐藏在网页识别画面里的文豪近端框（本地键，不转发飞机，
+        # 也不打断 U/O 自动流程；旧远距框仍由 I 触发，两层允许重叠）。
+        if k == "h":
+            _toggle_newview()
+            continue
         if st.get("sweep_active"):
             # 环视在后台线程转（2026-12-24）：主循环始终在读键 → 任何键都让环视停转；
             # 'l' 等飞行键照常往下透传给飞机（保证“任何时候 L 都能降落”）。
@@ -590,7 +664,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             # 2026-12-30：T 交接后（新 host 窗户流程）不能再靠 I 重置 handoff；
             # 交接前随时按 I 都会重新取图检测，不受影响。
             if st.get("handoff"):
-                print("\n▌ 已交接给窗户流程：不再用远距 I 检测；请在 B 检测窗口点选，A 按 K+回车确认", flush=True)
+                print("\n▌ 已交接给窗户流程：不再用远距 I 检测；H 显示/隐藏文豪近端框；"
+                      "SELECT 时按网页金色框编号选窗，READY 后按 K+回车确认", flush=True)
                 continue
             if st.get("det_busy"):
                 print("\n▌ 上一次检测还在跑，请稍候（按键照常转发）", flush=True)
@@ -604,6 +679,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             # ★ 2026-12-07: 加 `and moving` —— dry-run 下不跑 fly.sh，flight.manual_ok 永远是 False，
             #   以前会把数字全透传出去，导致"按数字选不了候选"（tracker 也就建不起来）。
             if st.get("handoff") or (live and moving and not flight.manual_ok):
+                if st.get("handoff") and _try_pane_click(k):
+                    continue
                 if live and k != "?":
                     flight.send(k)
                 continue
@@ -812,6 +889,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 while True:
                     kk = keys.get()
                     if kk:
+                        if kk == "h":
+                            _toggle_newview()
+                            continue
                         _o_key(kk)
                         reason = "按键 %r 中断" % kk
                         break
@@ -853,6 +933,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         _oth.join(0.02)
                         _okk = keys.get()
                         if _okk:
+                            if _okk == "h":
+                                _toggle_newview()
+                                continue
                             break
                     if _okk:
                         _o_key(_okk)
@@ -884,7 +967,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             if th is not None:
                                 th.join(timeout=0.5)
                             if moving:
-                                _st, _kk = flight.burst("w", t_blind, keypoll=keys.get)
+                                def _poll_no_h():
+                                    while True:
+                                        _c = keys.get()
+                                        if _c is None:
+                                            return None
+                                        if _c == "h":
+                                            _toggle_newview()
+                                            continue
+                                        return _c
+                                _st, _kk = flight.burst("w", t_blind, keypoll=_poll_no_h)
                                 time.sleep(DEADMAN)
                                 if _st == "key":
                                     print("▌   ★ 盲走被 %r 打断（已停）" % _kk, flush=True)
@@ -940,6 +1032,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             if moving:
                 print("\n▌ T 已转发 → 数字键交给飞机 / 文豪（选点 / y <轨迹ID>）；我们的候选已清空",
                       flush=True)
+                print("▌   → 窗户流程：按 H 在网页识别画面显示/隐藏文豪近端框；"
+                      "网页显示 SELECT 时按金色框编号(1/2..)选窗（等价点击窗格中心）；"
+                      "READY 后按 K + 回车确认", flush=True)
                 print("▌   → 接下来看飞机回显的提示（会打印在这里）：", flush=True)
                 print("▌      巡逻：『[巡逻] 前往 P1 / P1 扫视 x/8』", flush=True)
                 print("▌      发现红点 → 飞机打印『发现红点…请输 y 后回车』→ 输 y + 回车确认"

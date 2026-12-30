@@ -45,6 +45,7 @@ echo   【三、飞】
 echo     4  起飞          打开普通 SSH 前台终端，执行 ~/fly.sh（网页先生成脚本）
 echo.
 echo   【四、看】
+echo     C  纯查看       只开网页识别（不跑 ~/fly.sh、不解锁、不发设定点）：手持/桌面看远、近框
 echo     8  看状态        tmux / 端口 / GCS 进程
 echo     7  看监控网页    重开隧道(8080+5568) + 浏览器 127.0.0.1:8080
 echo.
@@ -74,6 +75,7 @@ if "%M%"=="8" goto status
 if "%M%"=="9" goto vlm
 if /i "%M%"=="A" goto adv
 if /i "%M%"=="B" goto winseg
+if /i "%M%"=="C" goto viewonly
 echo.
 echo   输入「%M%」不认识。请按上面列出的编号/字母。
 ping -n 3 127.0.0.1 >nul
@@ -155,8 +157,8 @@ echo.
 echo  [3/4] 笔记本窗户 GCS + 远距 YOLO 8098（I/U/O 用）
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
-start "笔记本窗户检测 - 点画面选窗" cmd /k "%~dp0start_gcs_window.bat"
-echo    已启动（GCS 在独立窗口；检测画面会弹出，别关）。
+start "笔记本窗户检测 - 网页画面" /min cmd /c "%~dp0start_gcs_window.bat"
+echo    已启动（GCS 在后台；画面进网页 8080「识别画面」，不弹 B 窗口）。
 call "%~dp0start_yolo.bat"
 echo    远距 YOLO 8098 已起/复用；新窗户 GCS 同时提供 8091 左目快照给旧 fly_console I/U/O。
 timeout /t 5 /nobreak >nul
@@ -173,8 +175,49 @@ echo        远距：I 检测 -> 数字选 -> U 环视 / O 自动接近到 5.5m -> T 交接给新窗
 echo     3. 交接后按新流程：T/已交接 -> 笔记本检测画面 SELECT 点击目标大窗 -> 回 A 等 READY。
 echo     4. 按 K 后 1.5 秒内回车确认；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
 echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
-echo     （A = 机载键盘前台；B = 笔记本窗户检测画面点击；远距 I/U/O 只在手动段用）
-echo     （网页 8080「识别画面」：T 前显示远距旧候选框；T 后旧框清空，B 窗口进入新 host 的 SELECT 选窗 UI）
+echo     （网页 8080「识别画面」= 唯一画面：I 旧远距框；H 显示/隐藏文豪近距框（可重叠）；不弹 B 窗口）
+echo     （T 交接后：网页显示 SELECT 时按金色框编号 1/2.. 选窗；READY 后 A 按 K + 回车确认）
+echo  ============================================================
+echo.
+pause & goto menu
+
+rem ============================================================
+rem  C. 纯查看（只识别、不动）
+rem ============================================================
+:viewonly
+echo.
+echo  ============================================================
+echo   纯查看：只识别窗户，不执行 ~/fly.sh、不解锁、不发设定点
+echo  ============================================================
+echo.
+echo  [1/5] 飞机端：窗户桥 + 网页监控（没在跑才起）
+%SSH% "source /opt/ros/noetic/setup.bash; source /home/visbot/ros_ws/devel/setup.bash 2>/dev/null; export ROS_MASTER_URI=http://127.0.0.1:11311; cd ~/UAV_micovio; if pgrep -f '^python3 .*window_live.py air --live' >/dev/null 2>&1; then echo    OK 窗户桥已在跑（复用）; else nohup python3 -u window_live.py air --live > /tmp/window_view.log 2>&1 & sleep 2; echo    已起窗户桥（后台等待 5568）; fi; if pgrep -f '^python3 .*flight_monitor.py' >/dev/null 2>&1; then echo    OK 网页监控已在跑（复用）; else nohup python3 -u flight_monitor.py > /tmp/flight_monitor_view.log 2>&1 & sleep 2; echo    已起网页监控（8080）; fi"
+echo.
+echo  [2/5] 笔记本 SSH 隧道（8080 网页 + 5568 检测）
+call :tunnel
+echo.
+echo  [3/5] 笔记本新窗户 GCS（无 B 窗口，画面进 8091 网页）+ 远距 YOLO 8098
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
+start "笔记本窗户检测 - 纯查看（不飞）" /min cmd /c "%~dp0start_gcs_window.bat"
+call "%~dp0start_yolo.bat"
+timeout /t 3 /nobreak >nul
+echo.
+echo  [4/5] 旧远距控制台纯查看（--live，不加 --allow-move：不跑 ~/fly.sh、不注入）
+start "远距 I/U/O 纯查看（不飞）" cmd /k "%PY%" scripts\fly_console.py --live
+echo.
+echo  [5/5] 打开网页 8080
+call :openweb_no_tunnel
+echo.
+echo  ============================================================
+echo   已起。怎么看：
+echo     - 网页 8080「识别画面」是唯一画面（不再弹 B 窗口）：
+echo         按 I   → 旧远距框（YOLO，按数字选/O 接近；T 后清空）
+echo         按 H   → 显示/隐藏文豪新流程的近端金色框/编号（可和旧框重叠；再按 H 关）
+echo     - 纯查看不解锁、不发设定点；I/U/O 里的 U/O 不会真的转/前进。
+echo     - 要演示 T→SELECT→K 或真飞：先按 5 收尾，切 MANUAL 按 2（start_all）→
+echo       网页生成 check 版 ~/fly.sh → 按 4 选 1（A 终端）或 2（远距控制台）；
+echo       交接后网页显示 SELECT 时按金色框编号 1/2.. 选窗，READY 后 K + 回车。
 echo  ============================================================
 echo.
 pause & goto menu

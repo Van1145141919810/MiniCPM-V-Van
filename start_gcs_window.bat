@@ -21,7 +21,7 @@ set "GLASS_LSD_REFIT=0"
 set "PYTHONPATH=%CD%"
 set "PYTHONIOENCODING=utf-8"
 
-echo 窗户 GCS：target=window mode=2（检测画面点选；A 终端在 SSH 前台）
+echo 窗户 GCS：无独立窗口，画面合成到网页 8080「识别画面」（I 旧框；H 文豪近端框）
 echo 插件：%KIT%\inspection.py
 echo 仓库：%CD%  隧道：localhost:5568 / 8080
 echo 远距快照：http://127.0.0.1:8091/snapshot.jpg（旧 fly_console I/U/O 用）

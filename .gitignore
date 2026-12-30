@@ -12,3 +12,4 @@ __pycache__/
 *.mov
 data/external/
 eval/models/
+.window_state/
