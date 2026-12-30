@@ -37,16 +37,16 @@ echo     现在在跑： 网页隧道 %P8080%   检测隧道 %P5568%   远距图 %P8091%   远距Y
 echo  ============================================================
 echo   【一、准备】
 echo     1  环境检查      ping / SSH / 两端 UAV_window 版本 / 本地插件
-echo     2  准备飞行      隧道(8080+5568) + 飞机 start_all(窗户/MicoVIO) + 新窗户 GCS + 远距 YOLO
+echo     2  准备飞行      隧道(8080+5568) + 飞机 start_all(窗户/MicoVIO) + GPU 地面端(文豪B + 旧远距独立窗口) + 远距 YOLO
 echo.
 echo   【二、飞之前】
 echo     3  静态自检      本地插件预热 + 机载 dry-run（不解锁、不发设定点）
 echo.
 echo   【三、飞】
-echo     4  起飞          打开普通 SSH 前台终端，执行 ~/fly.sh（网页先生成脚本）
+echo     4  起飞          1 普通 A 终端 / 2 远距控制台 / 3 远距控制台+自动对准（先按 2 准备、网页生成 ~/fly.sh）
 echo.
 echo   【四、看】
-echo     C  纯查看       只开识别（不跑 ~/fly.sh、不解锁、不发设定点）：网页=远距旧框，B 窗口=文豪近端框/点选
+echo     C  纯查看       只开识别（不跑 ~/fly.sh、不解锁、不发设定点）：OLD FAR 独立窗口=我的远距框，B 窗口=文豪近端框/点选
 echo     D  文豪手持     只读手持验证：约50m远距跟踪→~12m双目交接→4m试算（先停 C；不飞）
 echo     8  看状态        tmux / 端口 / GCS 进程
 echo     7  看监控网页    重开隧道(8080+5568) + 浏览器 127.0.0.1:8080
@@ -108,7 +108,8 @@ if exist "%KIT%\inspection.py" (echo    OK %KIT%\inspection.py) else (echo    x 
 if exist "%KIT%\quad_extract.py" (echo    OK %KIT%\quad_extract.py) else (echo    x 找不到 %KIT%\quad_extract.py)
 if exist "%KIT%\onnx_detect.py" (echo    OK %KIT%\onnx_detect.py) else (echo    x 找不到 %KIT%\onnx_detect.py)
 if exist "%KIT%\yolo26_dsE1280.pt" (echo    OK %KIT%\yolo26_dsE1280.pt) else (echo    x 找不到 %KIT%\yolo26_dsE1280.pt)
-if exist "%PYW%" (echo    OK GCS Python %PYW%) else (echo    x 找不到 GCS Python %PYW%)
+if exist "%PYV%" (echo    OK GPU GCS Python %PYV%) else (echo    x 找不到 venv_yolo Python %PYV%)
+"%PYV%" -c "import torch; print('   GPU torch cuda=', torch.cuda.is_available())" 2>nul
 if exist "%~dp0scripts\window_gcs_far.py" (echo    OK scripts\window_gcs_far.py（远距快照桥）) else (echo    x 找不到 scripts\window_gcs_far.py)
 echo    插件版本：e51caf38（首轮基线；含 lsd_box_to_quad，宿主默认 GLASS_LSD_REFIT=0）
 echo.
@@ -158,10 +159,11 @@ echo  [2/4] 笔记本 SSH 隧道（网页 8080 + 检测 5568）
 call :tunnel
 echo.
 echo  [3/4] 笔记本窗户 GCS + 远距 YOLO 8098（I/U/O 用）
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*gcs_gate*' -or $_.CommandLine -like '*window_live*' -or $_.CommandLine -like '*window_gcs_far*' -or $_.CommandLine -like '*window_handheld*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
-start "笔记本窗户检测 - 网页画面" /min cmd /c "%~dp0start_gcs_window.bat"
-echo    已启动（会弹 B 窗口「Window inspection - LIVE」= 文豪近端框/鼠标点选；网页 8080 = 旧远距框）。
+start "笔记本窗户检测 - 文豪B + 旧远距" /min cmd /c "%~dp0start_gcs_window.bat"
+echo    已启动（GPU venv_yolo）：B 窗口「Window inspection - LIVE」= 文豪近端框/鼠标点选；
+echo                       独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框/实时跟踪（网页 8080 仍作备份）。
 call "%~dp0start_yolo.bat"
 echo    远距 YOLO 8098 已起/复用；新窗户 GCS 同时提供 8091 左目快照给旧 fly_console I/U/O。
 timeout /t 5 /nobreak >nul
@@ -173,12 +175,12 @@ echo  ============================================================
 echo   起好了。按顺序做：
 echo     1. 网页「起飞配置」选「窗户」、定位源「micovio」、模式先选 check（拆桨联调）
 echo        或核对后切 drive；核对 4 m 停靠/高度/限制，预览并生成 ~/fly.sh。
-echo     2. 回到本菜单按 4：先选 1（普通 SSH A 终端）做 check；真飞选 2（远距 I/U/O 控制台）
+echo     2. 回到本菜单按 4：check 可用 1（A 终端）或 2（旧控制台，仅联调 T/点选/K，不注入 O）；真飞选 2（或 3 带自动对准）
 echo        远距：I 检测（top20）-> 选号(1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20) -> U 环视 / O 到 10m -> T 交接
 echo     3. 交接后按新流程：T/已交接 -> 笔记本检测画面 SELECT 点击目标大窗 -> 回 A 等 READY。
 echo     4. 按 K 后 1.5 秒内回车确认；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
 echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
-echo     （网页 8080「识别画面」= 旧远距框（I 候选；O 实时跟踪框；T 后清空）；B 窗口 = 文豪近端画面）
+echo     （OLD FAR 独立窗口 = 旧远距框（I 候选；O 实时跟踪框；T 后清空）；B 窗口 = 文豪近端画面；网页为备份）
 echo     （T 交接后：在 B 窗口 SELECT 用鼠标点击目标窗格（或按数字 1/2..）；READY 后 A 按 K + 回车确认）
 echo  ============================================================
 echo.
@@ -202,7 +204,7 @@ echo.
 echo  [3/5] 笔记本 SSH 隧道（8080 网页 + 5568 检测）
 call :tunnel
 echo.
-echo  [4/5] 笔记本新窗户 GCS（B 窗口=文豪近端框/鼠标点选）+ 远距 YOLO 8098
+echo  [4/5] 笔记本 GPU 地面端（B 窗口=文豪近端框/点选；OLD FAR 独立窗口=我的旧远距跟踪）+ 远距 YOLO 8098
 if not exist "%~dp0start_gcs_window.bat" (echo    x 找不到 start_gcs_window.bat & pause & goto menu)
 start "笔记本窗户检测 - 纯查看（不飞）" /min cmd /c "%~dp0start_gcs_window.bat"
 call "%~dp0start_yolo.bat"
@@ -216,10 +218,11 @@ call :openweb_no_tunnel
 echo.
 echo  ============================================================
 echo   已起。怎么看：
-echo     - 网页 8080「识别画面」= 你的旧远距框：按 I 出候选；数字锁定后 O 显示实时跟踪框（绿/橙/红）；T 后清空
+echo     - 独立窗口「OLD FAR - my window (tracking)」= 你的旧远距框：按 I 出候选（top20）；选号后 O 显示实时跟踪框（绿/橙/红）；T 后清空
 echo     - 笔记本新起的 B 窗口「Window inspection - LIVE」= 文豪近端框/编号和虚线；SELECT 时鼠标点目标窗格
-echo     - H（旧控制台）可选把文豪近端画面也叠进网页（默认关，仅对照；再按 H 关）
-echo     - 纯查看不解锁、不发设定点；I/U/O 里的 U/O 不会真的转/前进。
+echo     - 网页 8080「识别画面」仍显示同一旧远距层（备份；可改 ≤10 张/秒）；H 可选把文豪画面叠到网页（默认关）
+echo     - 纯查看不解锁、不发设定点；O 只跟踪显示（无看门狗、最长 60s），到单窗宽 235px≈10m 停；重复按 O 不打断
+echo     - 选号：1-9=#1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20；请选干净、较大、无遮挡的窗
 echo     - 要演示 T→SELECT→K 或真飞：先按 5 收尾，切 MANUAL 按 2（start_all）→
 echo       网页生成 check 版 ~/fly.sh → 按 4 选 1（A 终端）或 2（远距控制台）；
 echo       交接后在 B 窗口 SELECT 鼠标点目标窗格（或按数字 1/2..），READY 后 K + 回车。
@@ -267,7 +270,7 @@ start "文豪手持 - 机载采集(只读)" cmd /k ssh -t -i "%KEY%" -o StrictHostKeyCheck
 echo     机载采集窗口已弹出；等它显示「等候笔记本连接」...
 timeout /t 7 /nobreak >nul
 echo.
-echo  [4/5] 笔记本：文豪手持地面端（--full 全程；新窗口 B）
+echo  [4/5] 笔记本：文豪手持地面端（venv_yolo GPU；--full 全程；新窗口 B；慢机兼容已设）
 set "GLASS_ENGINE=torch"
 set "GLASS_OVERLAP=1"
 set "GLASS_WEIGHT=%~dp0..\window_plugin_e51\yolo26_dsE1280.pt"
@@ -304,7 +307,7 @@ set "GLASS_OVERLAP=1"
 set "GLASS_WEIGHT=%KIT%\yolo26_dsE1280.pt"
 set "PYTHONIOENCODING=gbk:replace"
 pushd "%WINL%"
-"%PYW%" window_live.py ground --plugin "%KIT%\inspection.py" --dry-run --check-plugin
+"%PYV%" window_live.py ground --plugin "%KIT%\inspection.py" --dry-run --check-plugin
 popd
 echo.
 echo  ========== 机载静态检查 ==========
@@ -329,15 +332,17 @@ echo      4) 飞手确认场地净空；实飞不要在 tmux/后台/重定向里跑
 echo.
 echo    1 = 普通 A 终端：进入后自己输入 ~/fly.sh；check 拆桨联调用它。
 echo    2 = 远距 I/U/O 控制台：旧 fly_console.py --live --allow-move，跑新 ~/fly.sh；
-echo        I 单帧检测(top20) / 选号(1-9,0,#Shift) / B 合并 / U 环视 / O 自动接近到 10m / T 交接。
-echo        它只读 8091 左目快照（由新 GCS 提供），仍用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
+echo        独立窗口「OLD FAR」显示旧远距框/实时跟踪（光流兜底、ROI 检测、top20）；
+echo        I 单帧检测(top20) / 选号(1-9,0,#Shift) / B 合并 / U 环视 / O 到 10m(235px) / T 交接。
+echo        O 只在飞机回显「[窗户] 手动」后注入 W（ROI 检测+定时全图+光流）；看门狗在真飞仍开启。
+echo        它仍从 8091 取左目图做检测、用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
 echo    3 = 同 2，但 O 带自动对准（--auto-center）：偏离中心时先 Q/E 转向 + R/F 升降纠偏，对好再 W；
 echo        分时注入（远端每批只认一个移动键），未实飞验证，首次建议用 2 手动对准。
 echo        L/X 随时生效：O/U 注入时任何按键先停注入再转发；不要拔 SSH 或关控制台。
 echo    A 终端端口转发已在菜单 2 的后台隧道里；实飞不要在 tmux/后台/重定向里跑。
 echo  ============================================================
 echo    1 = 普通 A 终端（check/近端；进入后自己输入 ~/fly.sh）
-echo    2 = 远距 I/U/O 控制台（真飞；只发 W，方向靠手动对准；需在控制台输入大写 FLY）
+echo    2 = 远距 I/U/O 控制台（真飞；只发 W，方向靠手动对准；需确认当前 ~/fly.sh 是 drive 并输入大写 FLY）
 echo    3 = 远距 I/U/O 控制台 + O 自动对准（Q/E 转向、R/F 升降纠偏；未实飞验证）
 echo  ============================================================
 set "DM="
@@ -352,14 +357,19 @@ echo.
 pause & goto menu
 
 :fly_move
+call :stack_check
+call :check_fly
 start "起飞 - 远距 I/U/O（新 host）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
 echo.
 echo    远距 I/U/O 控制台已弹出（内部跑新 ~/fly.sh）；按提示输入大写 FLY。
-echo    I/U/O 到 10m 后按 T 交接给新窗户流程；K+回车/M/J/L/X 都透传。
+echo    OLD FAR 窗口看旧框/跟踪；I 候选 top20、O 到 10m(235px) 后按 T 交接；
+echo    交接后在 B 窗口 SELECT 鼠标点目标窗格 → READY 后 K+回车；K/回车/M/J/L/X 都透传。
 echo.
 pause & goto menu
 
 :fly_move_center
+call :stack_check
+call :check_fly
 start "起飞 - 远距 I/U/O（自动对准）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move --auto-center
 echo.
 echo    远距 I/U/O 控制台（--auto-center）已弹出；按提示输入大写 FLY。
@@ -494,6 +504,36 @@ pause & goto menu
 rem ============================================================
 rem  子过程
 rem ============================================================
+:stack_check
+netstat -an | findstr /C:"LISTENING" | findstr /C:":5568 " >nul || goto stack_bad
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8091 " >nul || goto stack_bad
+netstat -an | findstr /C:"LISTENING" | findstr /C:":8098 " >nul || goto stack_bad
+%SSH% "tmux has-session -t uav 2>/dev/null" >nul 2>&1 || goto stack_bad
+%SSH% "pgrep -f '^python3 .*window_live.py air --live' >/dev/null 2>&1" || goto stack_bad
+%SSH% "pgrep -f '^python3 .*stage14_mission.py' >/dev/null 2>&1 && exit 6; exit 0"
+if errorlevel 1 (echo    x 飞机上已有飞行任务在跑：先落地并按 5 收尾 & pause & goto menu)
+exit /b 0
+
+:stack_bad
+echo.
+echo    x 起飞前栈检查未通过：请先按 2 准备飞行（飞机 tmux uav + window_live + 本机 5568/8091/8098）
+echo      （并确认 B 窗口和 OLD FAR 窗口已弹出；若在 C 纯查看或 D 手持状态，先按 5 收尾再按 2）
+pause & goto menu
+
+:check_fly
+echo.
+%SSH% "if [ -f ~/fly.sh ]; then echo    === 当前飞机 ~/fly.sh ===; grep -E '^(TARGET|LOCALIZATION|WINDOW_LIVE|GEN_TS|SITE)=' ~/fly.sh; else echo    x 找不到 ~/fly.sh; exit 7; fi"
+if errorlevel 1 (echo    x 请先到菜单 2 的网页生成 ~/fly.sh & pause & goto menu)
+%SSH% "grep -q '^WINDOW_LIVE=drive' ~/fly.sh"
+if not errorlevel 1 goto check_fly_ok
+echo    注意：当前 ~/fly.sh 的 WINDOW_LIVE 不是 drive（可能是 check 或旧脚本）！
+echo       真飞请先在网页切 drive 重新生成 ~/fly.sh；若只是拆桨 check 联调可以继续。
+set "GOC="
+set /p GOC=  继续启动控制台？(y/N):
+if /i not "%GOC%"=="y" goto menu
+:check_fly_ok
+exit /b 0
+
 :tunnel
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { $_.CommandLine -like '*-L 8080*' -or $_.CommandLine -like '*-L 5568*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
 start "" /min ssh -i "%KEY%" -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes -N -L 8080:127.0.0.1:8080 -L 5568:127.0.0.1:5568 %DRONE%
