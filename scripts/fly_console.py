@@ -1571,7 +1571,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     if sender is not None:
                         try:
                             box_now = tr.box if ok else None
-                            lost_now = (not ok) and bool(getattr(tr, "lost", False))
+                            lost_now = bool(getattr(tr, "lost", False))
                             sender.observe(
                                 meta.get("seq"), bool(ok),
                                 box_now, img.shape[1],
