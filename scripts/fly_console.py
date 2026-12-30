@@ -446,11 +446,10 @@ def grab_frame(live, offline_frames, idx):
     with urllib.request.urlopen(SNAP_RAW, timeout=3) as r:   # 2026-12-24: 5→3 s（O 在主循环里读图，超时别太长）
         raw = r.read()
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-    # 2026-11-26 修：8091?src=raw 是**并排双目** 3840x1080，而 window_finder 的
-    #   红点路只在左目（0~1920）上算坐标，三路模型也用同一套图。整幅喂进去 →
-    #   to_advice_dict 按 3840 归一化，x 坐标只剩一半（实测 center x 0.089 应为 0.178），
-    #   8091 上画的框/红圈会偏到左边一半。这里只取左目（和 stereo_rig.split 一致：左半 = 左目）。
-    if img is not None and img.shape[1] >= 2:
+    # 兼容两种 8091 输出：
+    #   · 旧并排双目 3840x1080（宽高比 ≥ 2）→ 只取左目（旧红点坐标按左目归一化）
+    #   · 2026-12-30 起新 GCS 输出单幅 1920x1080（网页满框）→ 整幅使用，不再切半
+    if img is not None and img.shape[1] >= 2 * img.shape[0]:
         img = np.ascontiguousarray(img[:, :img.shape[1] // 2])
     return img, "8091/raw(左目)"
 

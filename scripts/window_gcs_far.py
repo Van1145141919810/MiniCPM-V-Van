@@ -107,8 +107,8 @@ class _Snapshot:
         self.t = 0.0
         # 启动占位图：网页一加载就能拿到 200（不会显示"连不上"）；首帧到达后自动替换
         try:
-            img = np.zeros((1080, 3840, 3), np.uint8)
-            cv2.putText(img, "waiting for window bridge 5568 ...", (1100, 540),
+            img = np.zeros((1080, 1920, 3), np.uint8)
+            cv2.putText(img, "waiting for window bridge 5568 ...", (430, 540),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.6, (200, 200, 200), 3, cv2.LINE_AA)
             ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
             self.jpeg = buf.tobytes() if ok else None
@@ -117,10 +117,9 @@ class _Snapshot:
 
     def update(self, left):
         try:
+            # 2026-12-30：网页直接显示整张 16:9（1920x1080）；旧控制台 grab_frame 已兼容单幅
             big = cv2.resize(left, (1920, 1080), interpolation=cv2.INTER_LINEAR)
-            full = np.zeros((1080, 3840, 3), np.uint8)
-            full[:, :1920] = big
-            ok, buf = cv2.imencode(".jpg", full, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            ok, buf = cv2.imencode(".jpg", big, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
             if ok:
                 with self.lock:
                     self.left = left.copy()
