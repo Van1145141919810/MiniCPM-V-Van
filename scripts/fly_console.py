@@ -8,7 +8,7 @@
         I      8091 取图 → YOLO(8098) 检测窗户候选
         1-9    候选有效期内选候选（窗口外 / 已交接时透传）
         B      合并开关
-        O      自动接近到观察位（手动段；默认 5.5 m ≈ 单窗宽 427 px；到点提示按 T 交接；
+        O      自动接近到观察位（手动段；默认 10 m ≈ 单窗宽 235 px；到点提示按 T 交接；
                联调时由文豪的宿主调度 → 停用并行的 U/O；已交接或不在手动段时透传 —— 巡逻的 no 用）
         U      环视巡逻（手动段，真飞）：原地 45° 一档转一圈，连拍 2 帧 YOLO，
                找到“像窗户”的候选就停并出编号（2026-12-24 起；原来的「前进 4 m」已取消）
@@ -57,6 +57,7 @@ from advice_overlay import draw_advice, to_advice_dict, write_advice, write_advi
 from mcpv.yolo_finder import (YoloFinder, CandidateList, TargetTracker,
                               F_PX, WIN_M, DOT_D_M)  # noqa: E402
 from mcpv.tracker_adv import AdvTracker      # noqa: E402  KF + ByteTrack 两段关联
+from far_tracker import FarTracker, FlowTracker      # noqa: E402  KLT 光流兜底 + KF
 
 # ══════════════════════════════════════════════════════════════════
 # 新窗户无窗口地面端（window_gcs_far.py）的控制文件
@@ -146,6 +147,33 @@ TELEOP_YAW_RATE = 0.3      # rad/s = 17.2 °/s
 DEADMAN = 0.3              # s，松键后速度归零
 HZ = 20                    # 注入频率
 
+# 2026-12-30：候选扩展到 20 个后的选号映射：
+#   1-9 → #1-9；0 → #10；Shift+1..9（! @ # $ % ^ & * (）→ #11-19；Shift+0（)）→ #20
+_CAND_KEYS = {"0": 10, "!": 11, "@": 12, "#": 13, "$": 14, "%": 15, "^": 16,
+              "&": 17, "*": 18, "(": 19, ")": 20}
+
+
+def _cand_no_for_key(k):
+    """把按键映射成候选编号（1..20）；不是候选键返回 None。"""
+    if not k:
+        return None
+    if k.isdigit():
+        return 10 if k == "0" else int(k)
+    return _CAND_KEYS.get(k)
+
+
+def _box_iou_xyxy(a, b):
+    ax1, ay1, ax2, ay2 = [float(v) for v in a[:4]]
+    bx1, by1, bx2, by2 = [float(v) for v in b[:4]]
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    ua = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1) + max(0.0, bx2 - bx1) * max(0.0, by2 - by1) - inter
+    return inter / ua if ua > 0 else 0.0
+
 
 def _auto_center_step(ex, ey, w, h, wpx, mode):
     """O 的自动对准决策（仅 --auto-center 且真飞注入时用）。
@@ -186,11 +214,11 @@ MAX_YAW_DEG = 25.0
 
 # ── YOLO_LOOP_V1 ── 新交互的阈值
 #   交接观察位：**单窗宽像素**（不依赖测距）。2026-12-25 按文豪 #46 新流程：
-#   手动交接区间 4.5–6.5 m（先 ~5.5 m 观察位验证）、停靠目标 4 m；到观察位按 T 交接，
+#   手动交接区间 7–10 m（2026-12-30 按要求观察位改 10 m）、停靠目标 4 m；到观察位按 T 交接，
 #   之后他用同帧右目+位姿复核；窗宽估算只用于手动调试“到观察位就停”，
 #   不代替双目有效命中、不触发自动前飞。联调时由他的宿主调度 → 停用并行的 U/O。
-#   5.5 m 对应：f(1566.1) × 1.5 m ÷ 5.5 m ≈ 427 px。可用 --stop-m 现场调。
-STOP_WIN_PX = 427          # 兜底值；运行时按 --stop-m 重算
+#   10 m 对应：f(1566.1) × 1.5 m ÷ 10 m ≈ 235 px。可用 --stop-m 现场调。
+STOP_WIN_PX = 235          # 兜底值；运行时按 --stop-m 重算
 MAX_APPROACH_S = 20.0      # 自动接近最长 20 s（1.6 m/s ≈ 32 m 上限）
 
 # ── 环视巡逻（U）── 2026-12-24：U 改成“原地转一圈找窗”（原来的前进 4 m 取消）
@@ -516,8 +544,8 @@ def _yolo_offline_frames(video, start=0.45, step=1):
 
 def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offline_fps=10.0):
     merge = not bool(getattr(a, "no_merge", False))
-    # 交接观察位（米）→ 单窗像素宽。默认 5.5 m（4.5–6.5 的中点）≈ 427 px（f=1566.1, 窗 1.5 m）
-    stop_m = float(getattr(a, "stop_m", 5.5) or 5.5)
+    # 交接观察位（米）→ 单窗像素宽。默认 10 m ≈ 235 px（f=1566.1, 窗 1.5 m；文豪交接区间 7–10 m）
+    stop_m = float(getattr(a, "stop_m", 10.0) or 10.0)
     stop_px = int(round(F_PX * WIN_M / max(1.0, stop_m)))
     blind_max = float(getattr(a, "blind_push", 2.0) or 0.0)   # 最后几米盲走上限（0=关）
     watchdog = bool(getattr(a, "watchdog", True))            # "3 秒没接近"看门狗（真机默认开）
@@ -570,7 +598,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             w = c.window_width_px()
             print("▌   #%-2d score %.2f  单窗宽 %4.0f px  估距 %5.1f m  成员 %d"
                   % (c.no, c.score, w, F_PX * WIN_M / max(1.0, w), len(c.members)), flush=True)
-        print("▌   → 按数字键选一个；B 切换合并；其余键照常透传给飞机", flush=True)
+        print("▌   → 选号：1-9=#1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20；B 切换合并；其余键照常透传给飞机", flush=True)
         # 候选歧义提示（借鉴文豪 DOT_SEL_RATIO=0.7：第二名分数接近第一名时别瞎选）
         if len(cl.cands) >= 2:
             s1, s2 = cl.cands[0].score, cl.cands[1].score
@@ -588,7 +616,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                   % (type(e).__name__, e), flush=True)
             push_advice(ms={}, text="YOLO 检测失败，已忽略")
             return None
-        st["cands"] = CandidateList(r, merge=merge, topk=9)
+        st["cands"] = CandidateList(r, merge=merge, topk=20)
         st["sel"], st["tracker"], st["t_sel"] = None, None, 0.0
         if not quiet:
             show_cands(st["cands"])
@@ -602,7 +630,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
     print("=" * 70)
     print("  飞行控制台（YOLO 版）   模式：%s   注入：%s"
           % ("连飞机" if live else "桌面演练", _inj))
-    print("  I = 检测出候选    1-9 = 选候选    B = 合并开关    O = 自动接近到观察位（默认 5.5 m / 427 px）")
+    print("  I = 检测出候选    1-9/#0/Shift+1..0 = 选 #1..#20    B = 合并开关    O = 自动接近到观察位（默认 10 m / 235 px）")
     print("  U = 环视巡逻（原地 45° 一档转一圈，找到像窗户的候选就停并出编号）")
     print("  N/[ = 离线换帧    Esc = 退出")
     print("  其余键全部原样转发：WASD / R F / Q E / 空格 / T / G / M / L / X / Y / V / 回车")
@@ -687,7 +715,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     time.sleep(0.02)
                 print("\n▌ 退出控制台（飞机保持当前状态）")
                 break
-            if k in "iubogt" or (k.isdigit() and k != "0"):
+            if k in "iubogt" or _cand_no_for_key(k) is not None:
                 # 2026-12-30：等环视真正停下后继续处理这个键（I 可立即重新检测 / T 可交接），
                 # 不再要求用户再按一次。
                 _t0 = time.time()
@@ -720,37 +748,38 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             _bg_detect(None, None)       # 取图（8091）+ 检测全在后台线程 → 主循环继续读键
             continue
         # ---- 数字：候选有效期内=选候选；否则**照旧透传**（远端 1-5 是选点）----
-        if k.isdigit() and k != "0":
+        cand_no = _cand_no_for_key(k)
+        if cand_no is not None:
             # ★ 交接（T）之后 / 真飞且不在手动段 → 数字必须原样给文豪（他按数字 + T 选点）
             # ★ 2026-12-07: 加 `and moving` —— dry-run 下不跑 fly.sh，flight.manual_ok 永远是 False，
             #   以前会把数字全透传出去，导致"按数字选不了候选"（tracker 也就建不起来）。
             if st.get("handoff") or (live and moving and not flight.manual_ok):
-                if st.get("handoff") and _try_pane_click(k):
+                if st.get("handoff") and k.isdigit() and k != "0" and _try_pane_click(k):
                     continue
                 if live and k != "?":
                     flight.send(k)
                 continue
             cl = st["cands"]
             if cl is not None and cl.valid():
-                no = int(k)
+                no = cand_no
                 c = cl.get(no)
                 if c is None:
                     print("\n▌ 没有 #%d（当前 %d 个候选）" % (no, len(cl.cands)), flush=True)
                     continue
                 st["sel"] = no
-                st["tracker"] = AdvTracker(c.box,
+                st["tracker"] = FarTracker(c.box,
                                            win_ratio=(c.window_width_px()
                                                       / max(1.0, c.box[2] - c.box[0])))
                 st["t_sel"] = time.time()
                 tr = st["tracker"]
                 print("\n▌ 锁定 #%d  score %.2f  单窗宽 %.0f px  估距 %.1f m"
                       % (no, c.score, tr.window_width_px(), tr.dist_m()), flush=True)
-                print("▌   → 现在按 O（自动接近到观察位）或 WASD 自己靠近；到 %.1f m 观察位按 T 交接"
+                print("▌   → 现在按 O（自动接近到 %.1f m 观察位）或 WASD 自己靠近；到观察位按 T 交接"
                       % stop_m, flush=True)
                 push_advice(text="锁定 #%d" % no)
                 continue
             if cl is not None:
-                print("\n▌ 候选已过期（>%.0f s），数字键按原样透传；要选请重按 I"
+                print("\n▌ 候选已过期（>%.0f s），选号键按原样透传；要选请重按 I"
                       % CandidateList.TTL, flush=True)
             if live and k != "?":
                 flight.send(k)
@@ -841,7 +870,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                           % (type(e).__name__, e), flush=True)
                                     hits.append(False)
                                 else:
-                                    cl = CandidateList(r, merge=merge, topk=9)
+                                    cl = CandidateList(r, merge=merge, topk=20)
                                     last_cl = cl
                                     good = [c for c in cl.cands
                                             if c.score >= SWEEP_MIN_SCORE
@@ -889,20 +918,29 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 continue
             if st.get("det_busy"):
                 # 2026-12-22: yf(YoloFinder) 共用一个 socket，不线程安全 —— 后台检测没完时不能再来一个 detect
-                print("\n▌ 后台检测还在跑 —— 等「看图」结果出来再按 O（按键照常转发）", flush=True)
+                print("\n▌ 后台检测(I)还在跑：等候选结果出来 → 重新按数字锁定 → 再按 O"
+                      "（I 完成后旧锁定会清掉；按键照常转发）", flush=True)
                 continue
             tr = st["tracker"]
             if tr is None:
                 print("\n▌ 先 I 再按数字锁定一个候选", flush=True)
                 continue
             max_appr = float(getattr(a, "max_approach_s", 30.0) or 30.0)
+            if not moving:
+                max_appr = max(max_appr, 60.0)   # 纯查看：人拿着走，给足 60 s，不用 30 s 截断
             print("\n▌ 自动接近到观察位（单窗宽 ≥%d px ≈ %.1f m / 跟丢 / 按键 即停；最长 %.0f s）"
                   % (stop_px, stop_m, max_appr), flush=True)
+            if not moving:
+                print("▌   纯查看：只跟踪/显示，不发 W；请人拿着平稳往前（可走 60 s）", flush=True)
             reason = "达到上限"
             t_start = time.time()
             pushed = 0
             w_hist = []                      # (t, wpx) 用于"没在接近"看门狗
             stop_evt = threading.Event()
+            flow = FlowTracker()
+            flow_run = 0
+            flow_cap = 8 if moving else 15   # 连续光流兜底帧上限，防长期漂移
+            o_warned = [False]
             auto_center = bool(getattr(a, "auto_center", False))
             steer = {"mode": "center" if auto_center else "approach"}
             st["steer_mode"] = steer["mode"]
@@ -957,7 +995,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                 if ch == "\x1b":
                     st["quit"] = True
                     return
-                if ch in "iubogt" or (ch.isdigit() and ch != "0"):
+                if ch in "iubogt" or _cand_no_for_key(ch) is not None:
                     st.setdefault("defer", []).append(ch)
                     return
                 if ch and ch != "?" and live:
@@ -969,6 +1007,11 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     if kk:
                         if kk == "h":
                             _toggle_newview()
+                            continue
+                        if kk == "o":
+                            if not o_warned[0]:
+                                o_warned[0] = True
+                                print("\n▌ O 跟踪进行中（再按 O 不打断）；要停按其它键（L/X 立即透传）", flush=True)
                             continue
                         _o_key(kk)
                         reason = "按键 %r 中断" % kk
@@ -998,7 +1041,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     def _o_detect():
                         try:
                             _ores["r"] = yf.detect(img, conf=0.05, merge=merge,
-                                                   merge_gap=a.merge_gap, timeout=8.0)
+                                                   merge_gap=a.merge_gap, topk=20, timeout=8.0)
                         except Exception as _e:
                             _ores["err"] = _e
                         finally:
@@ -1014,6 +1057,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             if _okk == "h":
                                 _toggle_newview()
                                 continue
+                            if _okk == "o":
+                                continue
                             break
                     if _okk:
                         _o_key(_okk)
@@ -1027,13 +1072,43 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     high = [b for b in r["boxes"] if b[4] >= a.yolo_conf]
                     low = [b for b in r["boxes"] if 0.05 <= b[4] < a.yolo_conf]
                     ok, tsrc = tr.update(high, low)
+                    # 2026-12-30：YOLO 短时漏检 → KLT 光流兜底（视频里“连续 21 帧无观测”）
+                    if ok:
+                        flow_run = 0
+                        try:
+                            flow.reset(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), tuple(tr.box))
+                        except Exception:
+                            pass
+                    elif flow_run < flow_cap:
+                        try:
+                            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                            prop = flow.step(gray) if flow.ready else None
+                        except Exception:
+                            prop = None
+                        if prop is not None:
+                            # 优先采用与光流预测框重合的 YOLO 框（刷新尺度），否则用光流框
+                            chosen, best = None, 0.35
+                            for b in r["boxes"]:
+                                v = _box_iou_xyxy(prop, b)
+                                if v > best:
+                                    best, chosen = v, b[:4]
+                            box_use = chosen if chosen is not None else prop
+                            tr.accept(box_use, source="flow")
+                            ok, tsrc = True, "flow"
+                            flow_run += 1
+                            try:
+                                flow.reset(gray, tuple(tr.box))
+                            except Exception:
+                                pass
+                        else:
+                            flow_run = 0
                     wpx = tr.window_width_px()
                     if not ok and tr.lost:
                         reason = getattr(tr, "reason", "") or (
                             "跟丢（连续 %d 帧没检到）" % tr.missed)
-                        # ── 最后几米"盲走"兜底（2026-12-06；2026-12-25 观察位改 5.5 m）──
+                        # ── 最后几米"盲走"兜底（2026-12-06；2026-12-30 观察位改 10 m）──
                         #   近距离（窗 >150 px）模型本来就不稳（v2 尾段实测 0 框），
-                        #   但到观察位（默认 5.5 m）还差一点 → 用**最后可信的框宽**
+                        #   但到观察位（默认 10 m）还差一点 → 用**最后可信的框宽**
                         #   推出还差多少米，直飞这段（前视、有上限、任意键可中断）。
                         d_last = F_PX * WIN_M / max(1.0, tr.window_width_px())
                         need = d_last - stop_m
@@ -1052,6 +1127,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                             return None
                                         if _c == "h":
                                             _toggle_newview()
+                                            continue
+                                        if _c == "o":
                                             continue
                                         return _c
                                 _st, _kk = flight.burst("w", t_blind, keypoll=_poll_no_h)
@@ -1074,13 +1151,16 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     else:
                         w_hist.append((now, wpx))
                         w_hist = [x for x in w_hist if now - x[0] <= 3.0]
-                        if live and watchdog and len(w_hist) >= 8 and w_hist[0][1] > 0:
+                        # 2026-12-30：纯查看（moving=False）没有自动前进，不用“3 秒框宽没涨”看门狗；
+                        # 只有真飞自动注入 W 时才检查，避免人工走慢/停一下就被判停。
+                        if live and moving and watchdog and len(w_hist) >= 8 and w_hist[0][1] > 0:
                             grow = (wpx - w_hist[0][1]) / w_hist[0][1]
                             if grow < 0.03:
                                 reason = "3 秒内框宽没变大（%.1f%%）→ 可能没在接近，先停" % (grow * 100)
                                 break
                     push_advice(ms={"total": round(r["ms"], 1)},
-                                text=("对准中" if centering else "接近中") + " %.0f px" % wpx,
+                                text=("对准中" if centering else "接近中") + " %.0f px" % wpx
+                                + ("（光流）" if (ok and tsrc == "flow") else ""),
                                 track_state=("live" if ok else "coast"))
                     if pushed % 10 == 0:
                         print("▌   %s  单窗宽 %5.0f px  估距 %5.1f m"
@@ -1182,8 +1262,8 @@ def main():
     ap.add_argument("--merge-gap", type=float, default=0.15)
     ap.add_argument("--no-merge", action="store_true",
                     help="关闭「合并窗组」（默认开）")
-    ap.add_argument("--stop-m", type=float, default=5.5,
-                    help="交接观察位(米)：到这么近就自动停并提示按 T（默认 5.5 ≈ 手动交接区间 4.5–6.5 m 的中点；按文豪给的区间调）")
+    ap.add_argument("--stop-m", type=float, default=10.0,
+                    help="交接观察位(米)：到这么近就自动停并提示按 T（默认 10 m ≈ 单窗宽 235 px；文豪交接区间 7–10 m）")
     ap.add_argument("--blind-push", type=float, default=2.0,
                     help="跟丢时按最后估距盲走的上限(米)；0=关闭。默认 2.0")
     ap.add_argument("--auto-center", action="store_true",

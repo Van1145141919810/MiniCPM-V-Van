@@ -173,7 +173,7 @@ echo   起好了。按顺序做：
 echo     1. 网页「起飞配置」选「窗户」、定位源「micovio」、模式先选 check（拆桨联调）
 echo        或核对后切 drive；核对 4 m 停靠/高度/限制，预览并生成 ~/fly.sh。
 echo     2. 回到本菜单按 4：先选 1（普通 SSH A 终端）做 check；真飞选 2（远距 I/U/O 控制台）
-echo        远距：I 检测 -> 数字选 -> U 环视 / O 自动接近到 5.5m -> T 交接给新窗户流程
+echo        远距：I 检测（top20）-> 选号(1-9，0=#10，Shift+1..9=#11-19，Shift+0=#20) -> U 环视 / O 到 10m -> T 交接
 echo     3. 交接后按新流程：T/已交接 -> 笔记本检测画面 SELECT 点击目标大窗 -> 回 A 等 READY。
 echo     4. 按 K 后 1.5 秒内回车确认；M/空格/WASD 接管；J 降落，L 紧急降落，X 停桨。
 echo     5. 飞手独立遥控接管；飞完落地后按 5 收尾。
@@ -328,7 +328,7 @@ echo      4) 飞手确认场地净空；实飞不要在 tmux/后台/重定向里跑
 echo.
 echo    1 = 普通 A 终端：进入后自己输入 ~/fly.sh；check 拆桨联调用它。
 echo    2 = 远距 I/U/O 控制台：旧 fly_console.py --live --allow-move，跑新 ~/fly.sh；
-echo        I 单帧检测 / 数字选 / B 合并 / U 环视 / O 自动接近到 5.5m / T 交接给窗户流程。
+echo        I 单帧检测(top20) / 选号(1-9,0,#Shift) / B 合并 / U 环视 / O 自动接近到 10m / T 交接。
 echo        它只读 8091 左目快照（由新 GCS 提供），仍用旧 YOLO 8098；K/回车/M/J/L/X 原样透传。
 echo    3 = 同 2，但 O 带自动对准（--auto-center）：偏离中心时先 Q/E 转向 + R/F 升降纠偏，对好再 W；
 echo        分时注入（远端每批只认一个移动键），未实飞验证，首次建议用 2 手动对准。
@@ -354,7 +354,7 @@ pause & goto menu
 start "起飞 - 远距 I/U/O（新 host）" cmd /k "%PY%" scripts\fly_console.py --live --allow-move
 echo.
 echo    远距 I/U/O 控制台已弹出（内部跑新 ~/fly.sh）；按提示输入大写 FLY。
-echo    I/U/O 到 5.5m 后按 T 交接给新窗户流程；K+回车/M/J/L/X 都透传。
+echo    I/U/O 到 10m 后按 T 交接给新窗户流程；K+回车/M/J/L/X 都透传。
 echo.
 pause & goto menu
 
