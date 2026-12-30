@@ -104,6 +104,7 @@ class _Snapshot:
     def __init__(self):
         self.lock = threading.Lock()
         self.left = None
+        self.t = 0.0
         # 启动占位图：网页一加载就能拿到 200（不会显示"连不上"）；首帧到达后自动替换
         try:
             img = np.zeros((1080, 3840, 3), np.uint8)
@@ -124,12 +125,14 @@ class _Snapshot:
                 with self.lock:
                     self.left = left.copy()
                     self.jpeg = buf.tobytes()
+                    self.t = time.monotonic()
         except Exception as exc:
             print("[far-snapshot] encode failed: %r" % (exc,), flush=True)
 
     def get(self):
         with self.lock:
-            return self.jpeg
+            age = (time.monotonic() - self.t) if self.t else None
+            return self.jpeg, age
 
 
 SNAP = _Snapshot()
@@ -139,20 +142,32 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.end_headers()
+
     def do_GET(self):
         if self.path.split("?", 1)[0] != "/snapshot.jpg":
             self.send_response(404)
             self.end_headers()
             return
-        data = SNAP.get()
+        data, age = SNAP.get()
         if not data:
             self.send_response(503)
             self.end_headers()
             return
         self.send_response(200)
+        # 网页 8080 用 fetch() 跨端口取图 → 必须有 CORS；旧 gcs_gate 预览同样带这个头
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Expose-Headers", "X-Frame-Age, X-Det, Content-Type")
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if age is not None:
+            self.send_header("X-Frame-Age", "%.3f" % age)
         self.end_headers()
         self.wfile.write(data)
 
