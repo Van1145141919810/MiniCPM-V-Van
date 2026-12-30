@@ -226,12 +226,18 @@ def draw_advice(bgr, path=None, max_age=MAX_AGE_S):
                 pass
         if sel:
             try:
-                bx = sel.get("box") or sel.get("bx")
+                # 2026-12-30：O 跟踪期间画**实时跟踪框**（track_box），不再冻结在 I 时刻；
+                # 颜色/标签区分状态：live=绿 LOCK，coast=橙 COAST（预测撑住），stop=红 STOP。
+                tb = a.get("track_box")
+                state = a.get("track_state") if tb else None
+                bx = tb if tb else (sel.get("box") or sel.get("bx"))
+                color = {"coast": (0, 165, 255), "stop": (0, 0, 255)}.get(state, (0, 255, 0))
+                tag = {"coast": "COAST #%s", "stop": "STOP #%s"}.get(state, "LOCK #%s")
                 x1 = _px(bx[0], W); y1 = _px(bx[1], H)
                 x2 = _px(bx[2], W); y2 = _px(bx[3], H)
-                cv2.rectangle(out, (x1, y1), (x2, y2), (0, 255, 0), 3)
-                cv2.putText(out, "LOCK #%s" % sel.get("no", "?"), (x1 + 2, max(14, y1 - 6)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2, cv2.LINE_AA)
+                cv2.rectangle(out, (x1, y1), (x2, y2), color, 3)
+                cv2.putText(out, tag % sel.get("no", "?"), (x1 + 2, max(14, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
             except Exception:
                 pass
 
@@ -325,7 +331,7 @@ def _bar(img, lines, advice):
 
 
 def write_advice_yolo(cands, selected_no, merge, win_px, dist_m, W, H, ms=None,
-                      path=None, text=None):
+                      path=None, text=None, track_box=None, track_state="live"):
     """YOLO 模式的 advice.json（供 8091 识别画面画多候选 + 锁定框）。
 
     cands: [{"no":1,"box":[x1,y1,x2,y2],"score":0.87,"kind":"group"/"win","n":8}, ...]
@@ -351,6 +357,10 @@ def write_advice_yolo(cands, selected_no, merge, win_px, dist_m, W, H, ms=None,
             d["selected"] = {"no": c.get("no"),
                              "box": [nx(b[0]), ny(b[1]), nx(b[2]), ny(b[3])]}
             break
+    if track_box is not None:
+        b = track_box
+        d["track_box"] = [nx(b[0]), ny(b[1]), nx(b[2]), ny(b[3])]
+        d["track_state"] = track_state
     if win_px:
         d["win_px"] = round(float(win_px), 1)
     if dist_m:

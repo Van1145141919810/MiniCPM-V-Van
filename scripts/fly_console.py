@@ -498,7 +498,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         k, f = offline_frames[st["idx"] % len(offline_frames)]
         return f["clean"], "帧%d" % k
 
-    def push_advice(ms=None, text=None):
+    def push_advice(ms=None, text=None, track_state="live"):
         # ★ 2026-12-07: 桌面演练（没 --live）不写 advice.json。
         #   以前离线演练也写，这些框会被 gcs_gate 画到 8091 的【实时】画面上，
         #   但坐标来自录像帧 → 位置完全对不上，看起来像"误检"。
@@ -516,10 +516,17 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
         w, h = 1920, 1080
         if st["frame"] is not None:
             h, w = st["frame"].shape[:2]
+        tbox = None
+        if tr is not None and st.get("sel") is not None:
+            try:
+                tbox = tuple(float(v) for v in tr.box)
+            except Exception:
+                tbox = None
         try:
             write_advice_yolo(cands, st["sel"], merge, wpx,
                               (F_PX * WIN_M / wpx) if wpx else None,
-                              w, h, ms=ms or {"total": cl.ms}, text=text)
+                              w, h, ms=ms or {"total": cl.ms}, text=text,
+                              track_box=tbox, track_state=track_state)
         except Exception as e:
             print("[advice] 写失败（忽略）: %s" % e, flush=True)
 
@@ -1002,7 +1009,8 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         if grow < 0.03:
                             reason = "3 秒内框宽没变大（%.1f%%）→ 可能没在接近，先停" % (grow * 100)
                             break
-                    push_advice(ms={"total": round(r["ms"], 1)}, text="接近中 %.0f px" % wpx)
+                    push_advice(ms={"total": round(r["ms"], 1)}, text="接近中 %.0f px" % wpx,
+                                track_state=("live" if ok else "coast"))
                     if pushed % 10 == 0:
                         print("▌   %s  单窗宽 %5.0f px  估距 %5.1f m"
                               % (tag, wpx, tr.dist_m()), flush=True)
@@ -1015,6 +1023,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     time.sleep(DEADMAN)       # 松手，让它停住
             print("▌ 自动接近停止：%s；最后单窗宽 %.0f px，估距 %.1f m"
                   % (reason, tr.window_width_px(), tr.dist_m()), flush=True)
+            try:
+                push_advice(ms={}, text=("已停止：%s" % reason)[:30], track_state="stop")
+            except Exception:
+                pass
             if ("观察位" in reason) or ("盲走" in reason):
                 print("▌   ★ 已到观察位：按 T 交接给文豪（之后由他用右目+位姿复核窗心/法向）", flush=True)
             continue
