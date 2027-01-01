@@ -117,12 +117,14 @@ class FlowTracker:
 class _KFLog(object):
     """低帧率用：状态 [cx, cy, log w, log h, vcx, vcy, vlogw, vlogh] + 阻尼速度。
 
-    2027-01-01 离线 4 段视频 A/B：帧间隔>=0.13 s 时，同样 log-KF 的 5 fps 到达
-    从 2/4 提升到 4/4（10/30 fps 不启用，保持 AdvTracker 原 CV-KF）。接口与
+    2027-01-01 离线 4 段视频 A/B：帧间隔>=0.13 s 时启用 log-KF；tau=1.5 s 时
+    5 fps 4/4 到达且停止帧全在目标上，30→5 fps 中途降帧 8/8 到达；tau=0.5/1.0
+    会漂到错窗、tau=4.0 让 v3 不到 276 px，故默认 tau=1.5 s。
+    10/30 fps 不启用，保持 AdvTracker 原 CV-KF。接口与
     AdvTracker 的 _KF 相同：predict(dt) / update(box) / box()。
     """
 
-    def __init__(self, box, q=1e-2, r=1e-1, tau=2.0):
+    def __init__(self, box, q=1e-2, r=1e-1, tau=1.5):
         x1, y1, x2, y2 = [float(v) for v in box[:4]]
         w = max(1.0, x2 - x1)
         h = max(1.0, y2 - y1)
@@ -259,12 +261,12 @@ class FarTracker(AdvTracker):
 class LogFarTracker(FarTracker):
     """从锁定帧起就用 log-KF 的版本（离线 A/B 用；控制台在低帧率时也可整只换成它）。"""
 
-    def __init__(self, box, win_ratio=1.0, tau=2.0):
+    def __init__(self, box, win_ratio=1.0, tau=1.5):
         super(LogFarTracker, self).__init__(box, win_ratio=win_ratio)
         self.kf = _KFLog(box, tau=tau)
 
 
-def enable_log_kf(tr, tau=2.0):
+def enable_log_kf(tr, tau=1.5):
     """把现有 FarTracker 的 KF 切到 log-KF，保留中心/尺寸与 hist。
 
     控制台在 O 开始后才测出低帧率（前两帧 seq 间隔>=0.13 s），因此运行时切换；

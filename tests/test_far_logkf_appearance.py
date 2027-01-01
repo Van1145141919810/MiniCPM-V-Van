@@ -23,6 +23,7 @@ class FarLogKfTest(unittest.TestCase):
         self.assertNotIsInstance(tr.kf, _KFLog)
         enable_log_kf(tr)
         self.assertIsInstance(tr.kf, _KFLog)
+        self.assertEqual(tr.kf.tau, 1.5)      # 2027-01-01 A/B：tau=1.5 最优
         ok, src = tr.update([[110.0, 110.0, 210.0, 210.0, 0.9]], [])
         self.assertTrue(ok)
         b = tr.box

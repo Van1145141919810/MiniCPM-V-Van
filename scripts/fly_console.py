@@ -1506,11 +1506,12 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         prev_seq, prev_seq_t = seq_now, recv_now
                     low_fps = frame_dt_ema is not None and frame_dt_ema >= 0.13
                     if low_fps and not low_kf_on:
-                        # 2027-01-01：低帧率（<=7.7 fps）才切 log-size + 阻尼 KF；
-                        # 30/10 fps 保持原 CV-KF。5 fps 离线 A/B：到达 2/4 -> 4/4。
+                        # 2027-01-01：低帧率（<=7.7 fps）才切 log-size + 阻尼 KF(tau=1.5 s)；
+                        # 30/10 fps 保持原 CV-KF。5 fps 离线 A/B：tau=1.5 时 4/4 到达，
+                        # 30->5 fps 中途降帧 8/8 到达；tau=0.5/1.0 会漂窗，tau=4.0 会让 v3 不到点。
                         enable_log_kf(tr)
                         low_kf_on = True
-                        print("\n▌ 低帧率（源帧间隔≈%.2f s）→ 切换 log-size/阻尼 KF；"
+                        print("\n▌ 低帧率（源帧间隔≈%.2f s）→ 切换 log-size/阻尼 KF(tau=1.5 s)；"
                               "全图重锚帧启用外观核验" % frame_dt_ema, flush=True)
                     # 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标。
                     # 取图/推理都在这个线程里，接管键由 KeyPump 另一个线程读取；
