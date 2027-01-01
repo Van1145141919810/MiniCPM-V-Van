@@ -60,7 +60,8 @@ from advice_overlay import draw_advice, to_advice_dict, write_advice, write_advi
 from mcpv.yolo_finder import (YoloFinder, CandidateList, TargetTracker,
                               F_PX, WIN_M, DOT_D_M)  # noqa: E402
 from mcpv.tracker_adv import AdvTracker      # noqa: E402  KF + ByteTrack 两段关联
-from far_tracker import FarTracker, FlowTracker      # noqa: E402  KLT 光流兜底 + KF
+from far_tracker import (FarTracker, FlowTracker,            # noqa: E402
+                         appearance_score, enable_log_kf, filter_by_appearance)
 from far_protocol import FarSender                  # noqa: E402  p + ,/., 发送门控
 
 # ══════════════════════════════════════════════════════════════════
@@ -1294,6 +1295,10 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             w_hist = []                      # (t, wpx) 用于"没在接近"看门狗
             stall = {"n": 0}
             flow = FlowTracker()
+            app_gray = None                  # 上一成功帧的灰度/框：重锚外观核验模板
+            app_box = None
+            low_kf_on = False                # 本轮是否已切到低帧率 log-KF
+            app_rej = 0
             flow_run = 0
             yolo_miss = 0
             last_full_t = time.monotonic()
@@ -1500,6 +1505,13 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                                 else 0.7 * frame_dt_ema + 0.3 * dt_src)
                         prev_seq, prev_seq_t = seq_now, recv_now
                     low_fps = frame_dt_ema is not None and frame_dt_ema >= 0.13
+                    if low_fps and not low_kf_on:
+                        # 2027-01-01：低帧率（<=7.7 fps）才切 log-size + 阻尼 KF；
+                        # 30/10 fps 保持原 CV-KF。5 fps 离线 A/B：到达 2/4 -> 4/4。
+                        enable_log_kf(tr)
+                        low_kf_on = True
+                        print("\n▌ 低帧率（源帧间隔≈%.2f s）→ 切换 log-size/阻尼 KF；"
+                              "全图重锚帧启用外观核验" % frame_dt_ema, flush=True)
                     # 高/低分两段关联（ByteTrack 思路）：低分框只用于关联，不用于发现新目标。
                     # 取图/推理都在这个线程里，接管键由 KeyPump 另一个线程读取；
                     # 发送线程按帧龄与接管状态自行停发，不会被这里的 0.8 s 推理卡住。
@@ -1540,6 +1552,17 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     except Exception as e:
                         reason = "检测结果结构异常（停发）: %s: %s" % (type(e).__name__, e)
                         break
+                    gray_now = None
+                    if use_full and app_gray is not None and app_box is not None:
+                        # 2027-01-01：只在全图重锚帧做外观/上下文核验（阈值 0.30，
+                        # 4 段校准：正样本 102/104 保留、负样本 143/2488 误收）。
+                        try:
+                            gray_now = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                            high, low, rej = filter_by_appearance(
+                                high, low, tr, app_gray, app_box, gray_now, th=0.30)
+                            app_rej += int(rej)
+                        except Exception:
+                            pass
                     try:
                         ok, tsrc = tr.update(high, low)
                     except Exception as e:
@@ -1549,7 +1572,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     if ok:
                         flow_run = 0
                         try:
-                            flow.reset(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), tuple(tr.box))
+                            if gray_now is None:
+                                gray_now = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                            flow.reset(gray_now, tuple(tr.box))
                         except Exception:
                             pass
                     # 远段（单窗宽<160px≈>15m）容错更高：光流兜底帧数放宽（真飞 12 / 纯查看 20）；
@@ -1558,8 +1583,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                     flow_cap_now = ((12 if moving else 20) if far_now else flow_cap)
                     if not ok and flow_run < flow_cap_now:
                         try:
-                            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                            prop = flow.step(gray) if flow.ready else None
+                            if gray_now is None:
+                                gray_now = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                            prop = flow.step(gray_now) if flow.ready else None
                         except Exception:
                             prop = None
                         if prop is not None:
@@ -1569,6 +1595,15 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                                 v = _box_iou_xyxy(prop, b)
                                 if v > best:
                                     best, chosen = v, b[:4]
+                            if (chosen is not None and app_gray is not None
+                                    and gray_now is not None):
+                                try:
+                                    sa = appearance_score(app_gray, app_box,
+                                                          gray_now, chosen)[2]
+                                    if sa < 0.22 and _box_iou_xyxy(prop, chosen) < 0.7:
+                                        chosen = None
+                                except Exception:
+                                    pass
                             box_use = chosen if chosen is not None else prop
                             try:
                                 tr.accept(box_use, source="flow")
@@ -1579,7 +1614,7 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                             ok, tsrc = True, "flow"
                             flow_run += 1
                             try:
-                                flow.reset(gray, tuple(tr.box))
+                                flow.reset(gray_now, tuple(tr.box))
                             except Exception:
                                 pass
                             if tr.lost:          # 光流框触发“持续缩小/跟错”判据时同样停
@@ -1591,6 +1626,15 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
                         yolo_miss = 0
                     else:
                         yolo_miss += 1
+                    if ok:
+                        # 外观核验模板只跟着“成功帧”走（含光流兜底帧）
+                        try:
+                            if gray_now is None:
+                                gray_now = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                            app_gray = gray_now
+                            app_box = [float(v) for v in tr.box]
+                        except Exception:
+                            pass
                     try:
                         wpx = float(tr.window_width_px())
                     except Exception as e:

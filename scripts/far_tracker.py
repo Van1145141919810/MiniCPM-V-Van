@@ -10,6 +10,8 @@ AdvTracker（与文豪手持 --full 同一套 Kalman + 高/低分两段关联）
 """
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 
@@ -112,6 +114,59 @@ class FlowTracker:
         return nb
 
 
+class _KFLog(object):
+    """低帧率用：状态 [cx, cy, log w, log h, vcx, vcy, vlogw, vlogh] + 阻尼速度。
+
+    2027-01-01 离线 4 段视频 A/B：帧间隔>=0.13 s 时，同样 log-KF 的 5 fps 到达
+    从 2/4 提升到 4/4（10/30 fps 不启用，保持 AdvTracker 原 CV-KF）。接口与
+    AdvTracker 的 _KF 相同：predict(dt) / update(box) / box()。
+    """
+
+    def __init__(self, box, q=1e-2, r=1e-1, tau=2.0):
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        w = max(1.0, x2 - x1)
+        h = max(1.0, y2 - y1)
+        z = np.array([(x1 + x2) / 2.0, (y1 + y2) / 2.0, math.log(w), math.log(h)])
+        self.x = np.concatenate([z, np.zeros(4)])
+        self.P = np.eye(8) * 10.0
+        self.P[4:, 4:] *= 100.0
+        self.H = np.zeros((4, 8))
+        for i in range(4):
+            self.H[i, i] = 1.0
+        self.q, self.r = q, r
+        self.Q = np.eye(8) * q
+        self.Q[4:, 4:] *= 10.0
+        self.R = np.eye(4) * r
+        self.tau = float(tau)
+
+    def predict(self, dt=1.0):
+        d = math.exp(-dt / self.tau)
+        a = self.tau * (1.0 - d)
+        F = np.eye(8)
+        for i in range(4):
+            F[i, i + 4] = a
+            F[i + 4, i + 4] = d
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + self.Q
+        return self.x
+
+    def update(self, box):
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        w = max(1.0, x2 - x1)
+        h = max(1.0, y2 - y1)
+        z = np.array([(x1 + x2) / 2.0, (y1 + y2) / 2.0, math.log(w), math.log(h)])
+        S = self.H @ self.P @ self.H.T + self.R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ (z - self.H @ self.x)
+        self.P = (np.eye(8) - K @ self.H) @ self.P
+
+    def box(self):
+        cx, cy, lw, lh = self.x[:4]
+        w = math.exp(min(max(lw, 0.0), 8.0))
+        h = math.exp(min(max(lh, 0.0), 8.0))
+        return np.array([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0])
+
+
 class FarTracker(AdvTracker):
     """AdvTracker + accept()：把光流框/光流匹配的 YOLO 框作为一次正常更新喂回 KF。"""
 
@@ -199,3 +254,99 @@ class FarTracker(AdvTracker):
             self.lost_flag = False
             self.ever_lost = True
             self.reason = ""
+
+
+class LogFarTracker(FarTracker):
+    """从锁定帧起就用 log-KF 的版本（离线 A/B 用；控制台在低帧率时也可整只换成它）。"""
+
+    def __init__(self, box, win_ratio=1.0, tau=2.0):
+        super(LogFarTracker, self).__init__(box, win_ratio=win_ratio)
+        self.kf = _KFLog(box, tau=tau)
+
+
+def enable_log_kf(tr, tau=2.0):
+    """把现有 FarTracker 的 KF 切到 log-KF，保留中心/尺寸与 hist。
+
+    控制台在 O 开始后才测出低帧率（前两帧 seq 间隔>=0.13 s），因此运行时切换；
+    下一帧起按 log-KF 预测/更新。30/10 fps 不会调用这里。
+    """
+    if tr is None:
+        return tr
+    if not isinstance(getattr(tr, "kf", None), _KFLog):
+        tr.kf = _KFLog(tr.box, tau=tau)
+    return tr
+
+
+_APP_TH = 0.30
+_APP_KEEP_IOU = 0.50
+
+
+def _app_patch(gray, box, mx, my, size):
+    H, W = gray.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    w = max(1.0, x2 - x1)
+    h = max(1.0, y2 - y1)
+    xa = int(max(0, math.floor(x1 - mx * w)))
+    ya = int(max(0, math.floor(y1 - my * h)))
+    xb = int(min(W, math.ceil(x2 + mx * w)))
+    yb = int(min(H, math.ceil(y2 + my * h)))
+    if xb - xa < 2 or yb - ya < 2:
+        return None
+    p = gray[ya:yb, xa:xb]
+    p = cv2.resize(p, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32)
+    p -= p.mean()
+    n = float(np.linalg.norm(p))
+    if n < 1e-6:
+        return None
+    return p / n
+
+
+def appearance_score(prev_gray, prev_box, cur_gray, cand_box):
+    """灰度结构相似度：返回 (zNCC框内48, zNCC上下文64, 两者平均)。
+
+    2027-01-01 在 4 段视频、2488 个负候选/104 个正候选上校准：阈值 0.30 时
+    正样本保留 102/104、负样本误收 143/2488（平衡准确率 0.962）。
+    """
+    a = _app_patch(prev_gray, prev_box, 0.0, 0.0, 48)
+    b = _app_patch(cur_gray, cand_box, 0.0, 0.0, 48)
+    s_box = float(np.sum(a * b)) if (a is not None and b is not None) else -1.0
+    ac = _app_patch(prev_gray, prev_box, 0.5, 0.5, 64)
+    bc = _app_patch(cur_gray, cand_box, 0.5, 0.5, 64)
+    s_ctx = float(np.sum(ac * bc)) if (ac is not None and bc is not None) else -1.0
+    return s_box, s_ctx, 0.5 * s_box + 0.5 * s_ctx
+
+
+def filter_by_appearance(high, low, tr, prev_gray, prev_box, gray, th=_APP_TH,
+                         keep_iou=_APP_KEEP_IOU):
+    """全图重锚的候选门控（只用于重锚帧，正常 ROI/连续帧不增加此开销）。
+
+    - 与当前预测框 IoU>=keep_iou 的候选保留（连续帧强几何匹配）；
+    - 其余候选要求外观/上下文平均 zNCC>=th；几何上 _assoc 本来不会接受的候选
+      先便宜地排除，不改变关联结果；
+    - 返回 (kept_high, kept_low, rejected_count)。
+    """
+    pred = tr.box
+    pw = max(1.0, float(pred[2] - pred[0]))
+    ph = max(1.0, float(pred[3] - pred[1]))
+    pcx = (float(pred[0]) + float(pred[2])) / 2.0
+    pcy = (float(pred[1]) + float(pred[3])) / 2.0
+    kept_h, kept_l, rejected = [], [], 0
+    for lst, out in ((high, kept_h), (low, kept_l)):
+        for b in lst:
+            iou_pred = float(iou(pred, b[:4]))
+            if iou_pred >= keep_iou:
+                out.append(b)
+                continue
+            bcx = (float(b[0]) + float(b[2])) / 2.0
+            bcy = (float(b[1]) + float(b[3])) / 2.0
+            bd = math.hypot(bcx - pcx, bcy - pcy)
+            bw = max(1.0, float(b[2] - b[0]))
+            ratio = max(bw / pw, pw / bw)
+            if iou_pred < 0.03 and not (bd <= 0.70 * min(pw, ph) and ratio <= 1.7):
+                continue
+            s = appearance_score(prev_gray, prev_box, gray, b[:4])[2]
+            if s >= th:
+                out.append(b)
+            else:
+                rejected += 1
+    return kept_h, kept_l, rejected
