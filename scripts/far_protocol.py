@@ -73,6 +73,7 @@ class FarSender(object):
 
     def __init__(self, send_fn, gate_fn=None, clock=time.monotonic,
                  hz=DEFAULT_HZ, deadzone=DEFAULT_DEADZONE,
+                 exit_deadzone=None,
                  max_obs_age=DEFAULT_MAX_OBS_AGE, echo_grace=DEFAULT_ECHO_GRACE,
                  on_revoke=None):
         self._send = send_fn
@@ -80,6 +81,13 @@ class FarSender(object):
         self._clock = clock
         self.hz = float(hz)
         self.deadzone = float(deadzone)
+        # 2027-01-01 闭环简化仿真（5 fps、200 ms 延迟、WindowJog 0.4 m/s/0.25 s）：
+        # 方向决策加 3% 回滞（进入偏左/右仍 6%，回到 "/" 需进入 ±3%）后，平均居中
+        # 偏差 6.9%->5.2%、停止时 5.4%->2.9%，方向切换 0.59->0.06 次/s；故默认回滞
+        # 为 deadzone 的一半（0.06->0.03），可用 exit_deadzone 覆盖。
+        self.exit_deadzone = min(self.deadzone,
+                                 float(exit_deadzone) if exit_deadzone is not None
+                                 else 0.5 * self.deadzone)
         self.max_obs_age = float(max_obs_age)
         self.echo_grace = float(echo_grace)
         self._on_revoke = on_revoke
@@ -230,7 +238,13 @@ class FarSender(object):
                 return True
             self._frame_w = float(frame_w)
             self._box = tuple(float(v) for v in box[:4])
-            self._side = decide_side(self._box, self._frame_w, self.deadzone)
+            raw = decide_side(self._box, self._frame_w, self.deadzone)
+            prev = self._side
+            if prev in (",", ".") and raw != prev and raw == "/":
+                inner = decide_side(self._box, self._frame_w, self.exit_deadzone)
+                self._side = prev if inner == prev else raw
+            else:
+                self._side = raw
             self._obs_t = now
             self._source_age = max(0.0, float(source_age or 0.0))
             self._valid = True

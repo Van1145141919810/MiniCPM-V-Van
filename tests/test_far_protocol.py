@@ -66,6 +66,43 @@ class SideTest(unittest.TestCase):
 
 
 class FarSenderTest(unittest.TestCase):
+    def test_direction_hysteresis_enter_6pct_exit_3pct(self):
+        s, sent, _g = make()
+
+        def at(frac):
+            cx = 500.0 + frac * 1000.0
+            return [cx - 50.0, 100.0, cx + 50.0, 200.0]
+
+        # 进入偏左用 6%：-8% -> ","；-4% 仍在滞回内保持 ","；-2% 才回 "/"
+        self.assertEqual(s.observe(1, True, at(-0.08), 1000, now=0.00), True)
+        self.assertEqual(s.tick(now=0.00), ",")
+        s.observe(2, True, at(-0.04), 1000, now=0.05)
+        self.assertEqual(s.tick(now=0.05), ",")
+        s.observe(3, True, at(-0.02), 1000, now=0.10)
+        self.assertEqual(s.tick(now=0.10), "/")
+        # 从 "/" 跳到偏右超过 6% 立即换 "."；+4% 保持 "."；+2% 才回 "/"
+        s.observe(4, True, at(+0.08), 1000, now=0.15)
+        self.assertEqual(s.tick(now=0.15), ".")
+        s.observe(5, True, at(+0.04), 1000, now=0.20)
+        self.assertEqual(s.tick(now=0.20), ".")
+        s.observe(6, True, at(+0.02), 1000, now=0.25)
+        self.assertEqual(s.tick(now=0.25), "/")
+        self.assertEqual(sent, ["p,", ",", "/", ".", ".", "/"])
+        self.assertTrue(set("".join(sent)) <= {"p", ",", "/", "."})
+        self.assertEqual("".join(sent).count("p"), 1)
+        s.stop()
+
+    def test_hysteresis_state_resets_each_round(self):
+        s, sent, _g = make()
+        s.observe(1, True, [560, 0, 660, 10], 1000, now=0.00)   # +8% -> "."
+        self.assertEqual(s.tick(now=0.00), ".")
+        # 新的一轮没有上一帧方向，+4% 应按 6% 门限直接回 "/"
+        s.begin_round(threaded=False)
+        s.observe(1, True, [490, 0, 590, 10], 1000, now=1.00)   # +4% -> "/"
+        self.assertEqual(s.tick(now=1.00), "/")
+        self.assertEqual(sent, ["p.", "p/"])
+        s.stop()
+
     def test_p_once_then_one_direction_per_tick(self):
         s, sent, _g = make()
         self.assertTrue(s.observe(1, True, Box.mid(), 1000, now=0.0))
