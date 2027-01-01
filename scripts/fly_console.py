@@ -61,7 +61,8 @@ from mcpv.yolo_finder import (YoloFinder, CandidateList, TargetTracker,
                               F_PX, WIN_M, DOT_D_M)  # noqa: E402
 from mcpv.tracker_adv import AdvTracker      # noqa: E402  KF + ByteTrack 两段关联
 from far_tracker import (FarTracker, FlowTracker,            # noqa: E402
-                         appearance_score, enable_log_kf, filter_by_appearance)
+                         appearance_score, enable_log_kf, filter_by_appearance,
+                         reset_to_cv_kf)
 from far_protocol import FarSender                  # noqa: E402  p + ,/., 发送门控
 
 # ══════════════════════════════════════════════════════════════════
@@ -1292,6 +1293,9 @@ def run_yolo_loop(a, live, moving, flight, keys, yf, offline_frames=None, offlin
             reason = "达到上限(%.0f s)" % max_appr
             t_start = time.monotonic()
             pushed = 0
+            # 2027-01-01：每轮 O 都从 CV-KF 重新衡量帧率；若上次没重新选窗、
+            # 直接再按 O，先还原运动模型，避免上一轮的 log-KF 残留到高帧率轮。
+            reset_to_cv_kf(tr)
             w_hist = []                      # (t, wpx) 用于"没在接近"看门狗
             stall = {"n": 0}
             flow = FlowTracker()

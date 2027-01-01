@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 
 from far_tracker import (FarTracker, _KFLog, enable_log_kf,  # noqa: E402
-                         appearance_score, filter_by_appearance)
+                         reset_to_cv_kf, appearance_score, filter_by_appearance)
 
 
 class FarLogKfTest(unittest.TestCase):
@@ -41,6 +41,19 @@ class FarLogKfTest(unittest.TestCase):
         tr.predict(1.0)
         tr.kf.update([105.0, 105.0, 205.0, 205.0, 0.5])  # 带分数的检测框也可
         self.assertTrue(np.isfinite(tr.kf.box()).all())
+
+    def test_reset_to_cv_kf_for_new_round(self):
+        tr = FarTracker([100.0, 100.0, 200.0, 200.0])
+        enable_log_kf(tr)
+        self.assertIsInstance(tr.kf, _KFLog)
+        reset_to_cv_kf(tr)
+        self.assertNotIsInstance(tr.kf, _KFLog)
+        ok, src = tr.update([[104.0, 104.0, 204.0, 204.0, 0.9]], [])
+        self.assertTrue(ok)
+        self.assertTrue(np.isfinite(tr.box).all())
+        # 重置后再 enable 仍可切回 log-KF（新一轮低帧率）
+        enable_log_kf(tr)
+        self.assertIsInstance(tr.kf, _KFLog)
 
 
 class AppearanceTest(unittest.TestCase):

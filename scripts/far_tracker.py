@@ -15,7 +15,7 @@ import math
 import cv2
 import numpy as np
 
-from mcpv.tracker_adv import AdvTracker, _cxcywh
+from mcpv.tracker_adv import AdvTracker, _KF, _cxcywh
 from mcpv.yolo_finder import iou
 
 
@@ -276,6 +276,20 @@ def enable_log_kf(tr, tau=1.5):
         return tr
     if not isinstance(getattr(tr, "kf", None), _KFLog):
         tr.kf = _KFLog(tr.box, tau=tau)
+    return tr
+
+
+def reset_to_cv_kf(tr):
+    """新一轮 O 开始时用：若上一轮切过 log-KF，先还原为原 CV-KF。
+
+    2027-01-01 自检：操作员没重新选窗、直接再按 O 时 st['tracker'] 会沿用；
+    若上一轮已切 log-KF，而新一轮帧率是 10/30 fps，必须重新按新帧率自适应。
+    保留当前框与 hist，只重置运动模型。
+    """
+    if tr is None:
+        return tr
+    if isinstance(getattr(tr, "kf", None), _KFLog):
+        tr.kf = _KF(tr.box)
     return tr
 
 
